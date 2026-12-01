@@ -147,12 +147,13 @@ export const getAllPosts = async (req: Request, res: Response) => {
 
     const filters = result.data;
 
-    const { where } = blogFilters(filters);
+    const whereCondition = blogFilters(filters);
+
     const skip = (filters.page - 1) * filters.limit;
 
     const [posts, totalPosts] = await Promise.all([
       prisma.post.findMany({
-        where,
+        where: whereCondition,
         skip,
         take: filters.limit,
         orderBy: { [filters.sortBy]: filters.order },
@@ -171,7 +172,7 @@ export const getAllPosts = async (req: Request, res: Response) => {
           createdAt: true,
         },
       }),
-      prisma.post.count(where),
+      prisma.post.count({ where: whereCondition }),
     ]);
 
     const meta = buildPageMeta(totalPosts, filters.page, filters.limit);

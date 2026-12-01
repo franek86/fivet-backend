@@ -791,7 +791,7 @@ export const getPriceBounds = async (_req: Request, res: Response) => {
       max: _max[k] ?? null,
     });
 
-    res.json({ price: pair("price"), beam: pair("beam"), lenght: pair("lengthOverall"), dwt: pair("dwt") });
+    res.json({ price: pair("price"), beam: pair("beam"), length: pair("lengthOverall"), dwt: pair("dwt") });
   } catch (error) {
     console.log(error);
     res.status(500).json({ message: "Internal server error" });
