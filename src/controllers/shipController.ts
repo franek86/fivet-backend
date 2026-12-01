@@ -774,3 +774,26 @@ export const reviewApprovalShip = async (req: Request<{ shipId: string }>, res: 
     });
   }
 };
+
+/* 
+MIN AND MAX SHIPS PRICE
+Calculate min and max price overole. 
+*/
+export const getPriceBounds = async (_req: Request, res: Response) => {
+  try {
+    const { _min, _max } = await prisma.ship.aggregate({
+      _min: { price: true, dwt: true, lengthOverall: true, beam: true },
+      _max: { price: true, dwt: true, lengthOverall: true, beam: true },
+    });
+
+    const pair = (k: "price" | "dwt" | "lengthOverall" | "beam") => ({
+      min: _min[k] ?? null,
+      max: _max[k] ?? null,
+    });
+
+    res.json({ price: pair("price"), beam: pair("beam"), lenght: pair("lengthOverall"), dwt: pair("dwt") });
+  } catch (error) {
+    console.log(error);
+    res.status(500).json({ message: "Internal server error" });
+  }
+};

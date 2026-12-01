@@ -97,7 +97,7 @@ export const UserFilterSchema = z.object({
     .optional(),
   createdFrom: z.string().date().optional(),
   createdTo: z.string().date().optional(),
-  sortBy: z.enum(["createdAt"]).default("createdAt"),
+  sortBy: z.enum(["createdAt", "fullName", "lastLogin"]).default("createdAt"),
   order: z.enum(["asc", "desc"]).default("desc"),
   page: z.coerce.number().int().min(1).default(1),
   limit: z.coerce.number().int().min(1).max(100).default(12),

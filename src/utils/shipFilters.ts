@@ -40,8 +40,18 @@ const parseRange = (value: string) => {
  *
  * @returns A `where` filter object containing conditional query
  */
+
+const rangeWhere = (min?: number, max?: number) =>
+  min !== undefined || max !== undefined
+    ? {
+        ...(min !== undefined && { gte: min }),
+        ...(max !== undefined && { lte: max }),
+      }
+    : undefined;
+
 export const shipFilters = (filters: ShipFilters) => {
-  const { shipType, search, isPublished, minPrice, maxPrice } = filters;
+  const { shipType, search, isPublished, minPrice, maxPrice, minBeam, maxBeam, minDwt, maxDwt, minLengthOverall, maxLengthOverall } =
+    filters;
 
   const where: Prisma.ShipWhereInput = {};
 
@@ -76,12 +86,20 @@ export const shipFilters = (filters: ShipFilters) => {
   }
 
   // Price
-  if (minPrice !== undefined || maxPrice !== undefined) {
-    where.price = {
-      ...(minPrice !== undefined && { gte: minPrice }),
-      ...(maxPrice !== undefined && { lte: maxPrice }),
-    };
-  }
+  const price = rangeWhere(minPrice, maxPrice);
+  if (price) where.price = price;
+
+  //Beam
+  const beam = rangeWhere(minBeam, maxBeam);
+  if (beam) where.beam = beam;
+
+  //DWT
+  const dwt = rangeWhere(minDwt, maxDwt);
+  if (dwt) where.dwt = dwt;
+
+  //Lenght Overall
+  const lengthOverall = rangeWhere(minLengthOverall, maxLengthOverall);
+  if (lengthOverall) where.lengthOverall = lengthOverall;
 
   // Ship type
   if (shipType.length > 0) {
