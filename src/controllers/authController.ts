@@ -481,7 +481,7 @@ const notifyAdminAboutNewUser = async (user: { id: string; fullName: string; rol
   }
 
   const reviewUrl = `${process.env.FRONTEND_URL}/admin/users/${user.id}`;
-  await sendAdminNotification(admin.id, `New user created: ${user.fullName}`, NotificationType.INFO);
+  await sendAdminNotification(`New user created: ${user.fullName}`, NotificationType.INFO);
 
   await sendEmail(admin.email, "New User created", "user-notification-email", {
     userName: user.fullName,

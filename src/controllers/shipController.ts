@@ -188,7 +188,7 @@ export const createShip = async (req: Request, res: Response): Promise<void> => 
     /* Add notification */
     if (req.user!.role !== "ADMIN" && admin) {
       //send notification to admin
-      await sendAdminNotification(admin.id, `New ship created: ${newShip.shipName}`, NotificationType.INFO);
+      await sendAdminNotification(`New ship created: ${newShip.shipName}`, NotificationType.INFO);
 
       //Send email to admin
       await sendEmail(emailToSend, "New Ship Pending Approval", "ship-notification-email", emailData);

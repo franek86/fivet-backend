@@ -59,6 +59,7 @@ export const createInquiry = async (req: Request<ShipParams>, res: Response) => 
           userId: recipientId,
           type: "INFO",
           message: `New inquiry for ${ship.shipName} from ${data.senderName} : ${data.subject}`,
+          audience: "USER",
         },
       }),
     ]);
@@ -225,7 +226,6 @@ export const deleteInquiry = async (req: Request, res: Response) => {
  */
 
 export const saveInquirySenderToAddressBook = async (req: Request, res: Response) => {
-  console.log("Request param id ========= ", req.params);
   const params = idParamsSchema.safeParse(req.params);
   if (!params.success) return res.status(400).json({ error: "Invalid inquiry id" });
 

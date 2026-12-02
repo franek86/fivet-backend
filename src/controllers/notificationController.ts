@@ -1,16 +1,16 @@
 import { Request, Response } from "express";
-import { NotificationType } from "@prisma/client";
+import { NotificationType, Prisma } from "@prisma/client";
 import prisma from "../prismaClient";
 
 import { UpdateNotificationInput, UpdateNotificationSchema } from "../schemas/notification.schema";
 import { getIO } from "../services/socket.service";
 
-export const sendAdminNotification = async (userId: string, message: string, type: NotificationType) => {
+export const sendAdminNotification = async (message: string, type: NotificationType) => {
   const notification = await prisma.notification.create({
     data: {
-      userId,
       message,
       type,
+      audience: "ADMIN",
     },
   });
 
@@ -27,8 +27,8 @@ export const sendAdminNotification = async (userId: string, message: string, typ
   //Update unread count
   const unreadCount = await prisma.notification.count({
     where: {
-      userId: notification.userId,
       isRead: false,
+      audience: "ADMIN",
     },
   });
 
@@ -45,6 +45,7 @@ export const sendUserNotification = async (userId: string, message: string, type
       userId,
       message,
       type,
+      audience: "USER",
     },
   });
 
@@ -53,6 +54,7 @@ export const sendUserNotification = async (userId: string, message: string, type
     where: {
       userId: notification.userId,
       isRead: false,
+      audience: "USER",
     },
   });
 
@@ -68,46 +70,47 @@ export const sendUserNotification = async (userId: string, message: string, type
 
 export const getNotifications = async (req: Request, res: Response): Promise<void> => {
   const userId = req.user?.userId;
+
   if (!userId) {
     res.status(404).json("User not found.");
     return;
   }
 
-  try {
-    const response = await prisma.notification.findMany({
-      where: { userId },
-      orderBy: { createdAt: "desc" },
-    });
+  const page = Math.max(Number(req.query.page) || 1, 1);
+  const limit = Math.min(Math.max(Number(req.query.limit) || 10, 1), 50);
 
-    res.status(200).json(response);
-  } catch (error) {
-    console.log(error);
-    res.status(500).json({ error: (error as Error).message });
-  }
-};
+  const skip = (page - 1) * limit;
 
-export const getUnreadNotification = async (req: Request, res: Response): Promise<void> => {
-  const userId = req.user!.userId;
-  if (!userId) {
-    res.status(404).json("User not found.");
-    return;
-  }
+  const isAdmin = req.user?.role === "ADMIN";
+  const where: Prisma.NotificationWhereInput = isAdmin
+    ? {
+        audience: "ADMIN",
+      }
+    : {
+        userId,
+        audience: "USER",
+      };
+
   try {
-    const [notifications, unreadCount] = await prisma.$transaction([
+    const [notifications, unreadCount, total] = await prisma.$transaction([
       prisma.notification.findMany({
-        where: { userId, isRead: false },
+        where,
         orderBy: { createdAt: "desc" },
       }),
 
       prisma.notification.count({
         where: {
-          userId,
+          ...where,
           isRead: false,
         },
       }),
+
+      prisma.notification.count({
+        where,
+      }),
     ]);
 
-    res.json({ notifications, unreadCount });
+    res.status(200).json({ notifications, unreadCount, total, page, limit, totalPages: Math.ceil(total / limit) });
   } catch (error) {
     console.log(error);
     res.status(500).json({ error: (error as Error).message });

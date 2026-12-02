@@ -4,6 +4,7 @@ import Stripe from "stripe";
 import { stripe } from "../utils/stripe";
 import prisma from "../prismaClient";
 import { NotFoundError, ValidationError } from "../helpers/error.helpers";
+import { sendAdminNotification } from "./notificationController";
 
 const mapStripeSubscriptionStatus = (status: Stripe.Subscription.Status) => {
   switch (status) {
@@ -88,6 +89,8 @@ const handleCheckoutCompleted = async (session: Stripe.Checkout.Session) => {
       currentPeriodEnd: new Date(subscription.items.data[0].current_period_end * 1000),
     },
   });
+
+  await sendAdminNotification(`${userId} successfully subscribed to ${plan}`, "INFO");
 };
 
 /* Handle subsciption create */

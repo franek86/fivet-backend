@@ -298,6 +298,7 @@ export const updateVerifyUserByAdmin = async (req: Request, res: Response, next:
         userId: targetUser.id,
         type: "INFO",
         message: verificationStatusDefaultBody(verificationStatus),
+        audience: "USER",
       },
     });
 
