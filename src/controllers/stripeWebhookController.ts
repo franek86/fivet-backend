@@ -64,7 +64,7 @@ const handleCheckoutCompleted = async (session: Stripe.Checkout.Session) => {
     },
   });
 
-  await prisma.subscription.upsert({
+  const subRow = await prisma.subscription.upsert({
     where: {
       stripeSubscriptionId: subscription.id,
     },
@@ -90,7 +90,41 @@ const handleCheckoutCompleted = async (session: Stripe.Checkout.Session) => {
     },
   });
 
-  await sendAdminNotification(`${userId} successfully subscribed to ${plan}`, "INFO");
+  await prisma.payment.updateMany({
+    where: { userId, subscriptionId: null },
+    data: { subscriptionId: subRow.id },
+  });
+
+  const invoiceId = typeof session.invoice === "string" ? session.invoice : session.invoice?.id;
+
+  if (invoiceId) {
+    const invoice = await stripe.invoices.retrieve(invoiceId);
+
+    if (invoice.status === "paid") {
+      await prisma.payment.upsert({
+        where: { stripeInvoiceId: invoice.id },
+        update: { status: "PAID", paidAt: new Date(), subscriptionId: subRow.id },
+        create: {
+          userId,
+          subscriptionId: subRow.id,
+          stripeInvoiceId: invoice.id,
+          amount: invoice.amount_paid,
+          currency: invoice.currency,
+          status: "PAID",
+          paidAt: new Date(),
+        },
+      });
+    }
+  }
+
+  const user = await prisma.user.update({
+    where: { id: userId },
+    data: { stripeCustomerId: customerId },
+    select: { fullName: true, email: true },
+  });
+
+  // Send notification to admin
+  await sendAdminNotification(`${user.fullName} (${user.email}) successfully subscribed to ${plan}`, "INFO");
 };
 
 /* Handle subsciption create */
@@ -188,14 +222,21 @@ const handleInvoicePaid = async (invoice: Stripe.Invoice) => {
     return;
   }
 
+  const userId =
+    invoice.parent?.subscription_details?.metadata?.userId ?? (await stripe.subscriptions.retrieve(subscriptionId)).metadata?.userId;
+
+  if (!userId) throw new ValidationError("Missing userId for invoice");
+
   const subscription = await prisma.subscription.findUnique({
     where: {
       stripeSubscriptionId: subscriptionId,
     },
+    select: { id: true },
   });
 
   if (!subscription) {
-    throw new ValidationError(`Subscription ${subscriptionId} not found`);
+    console.warn(`invoice.paid arrived before subscription ${subscriptionId}`);
+    return;
   }
 
   await prisma.payment.upsert({
@@ -209,8 +250,8 @@ const handleInvoicePaid = async (invoice: Stripe.Invoice) => {
     },
 
     create: {
-      userId: subscription.userId,
-      subscriptionId: subscription.id,
+      userId,
+      subscriptionId: subscription?.id ?? null,
       stripeInvoiceId: invoice.id,
       amount: invoice.amount_paid,
       currency: invoice.currency,

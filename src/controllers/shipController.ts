@@ -77,7 +77,7 @@ CREATE SHIP
 Authenticate user can create ship
 */
 export const createShip = async (req: Request, res: Response): Promise<void> => {
-  const role = req.user?.role;
+  /* const role = req.user?.role; */
   const userId = req.user?.userId;
   if (!userId) {
     res.status(401).json({ message: "Unauthorized" });

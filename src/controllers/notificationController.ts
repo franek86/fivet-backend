@@ -1,9 +1,10 @@
 import { Request, Response } from "express";
-import { NotificationType, Prisma } from "@prisma/client";
+import { NotificationAudience, NotificationType, Prisma } from "@prisma/client";
 import prisma from "../prismaClient";
 
 import { UpdateNotificationInput, UpdateNotificationSchema } from "../schemas/notification.schema";
 import { getIO } from "../services/socket.service";
+import { AuthError } from "../helpers/error.helpers";
 
 export const sendAdminNotification = async (message: string, type: NotificationType) => {
   const notification = await prisma.notification.create({
@@ -95,6 +96,7 @@ export const getNotifications = async (req: Request, res: Response): Promise<voi
     const [notifications, unreadCount, total] = await prisma.$transaction([
       prisma.notification.findMany({
         where,
+        skip,
         orderBy: { createdAt: "desc" },
       }),
 
@@ -211,6 +213,61 @@ export const deleteNotification = async (req: Request<{ id: string }>, res: Resp
 
     res.status(200).json({
       message: `Notification by ${id} deleted successfully`,
+    });
+  } catch (error) {
+    console.log(error);
+    res.status(500).json({ error: (error as Error).message });
+  }
+};
+
+export const deleteAllNotifications = async (req: Request, res: Response) => {
+  try {
+    const userId = req.user?.userId;
+    if (!userId) {
+      throw new AuthError("Unauthorized.");
+    }
+
+    const role = req.user?.role;
+
+    const result = await prisma.notification.deleteMany({
+      where: {
+        OR: [
+          {
+            audience: NotificationAudience.USER,
+            userId,
+          },
+          ...(role === "ADMIN" ? [{ audience: NotificationAudience.ADMIN }] : []),
+        ],
+      },
+    });
+
+    res.status(200).json({
+      message: "All notifications deleted successfully.",
+      deletedCount: result.count,
+    });
+  } catch (error) {
+    console.log(error);
+    res.status(500).json({ error: (error as Error).message });
+  }
+};
+
+export const markAllNotificationsAsRead = async (req: Request, res: Response) => {
+  try {
+    const userId = req.user?.userId;
+
+    const result = await prisma.notification.updateMany({
+      where: {
+        userId,
+        isRead: false,
+      },
+      data: {
+        isRead: true,
+      },
+    });
+
+    res.status(200).json({
+      message: "All notifications marked as read.",
+      updatedCount: result.count,
     });
   } catch (error) {
     console.log(error);

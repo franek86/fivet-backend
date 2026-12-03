@@ -427,6 +427,7 @@ model Notification {
   message  String
   type NotificationType @default(INFO)
   audience  NotificationAudience
+  link String?
 
   isRead    Boolean  @default(false)
 
