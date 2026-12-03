@@ -80,7 +80,7 @@ export const initializeSocket = (server: http.Server) => {
   /* -------------------------------------------------------------------------- */
   ioServer.use((socket, next) => {
     const cookieHeader = socket.handshake.auth?.token;
-    if (typeof !cookieHeader !== "string" || !cookieHeader) {
+    if (typeof cookieHeader !== "string" || !cookieHeader) {
       return next(new AuthError("Unauthorized"));
     }
 
@@ -108,33 +108,36 @@ export const initializeSocket = (server: http.Server) => {
     // Admin room
     if (role === "ADMIN") {
       socket.join("admin-room");
+      socket.emit("users:online", { userIds: Array.from(onlineUsers.keys()) });
+    } else if (addOnlineUser(userId, socket.id)) {
+      ioServer.to("admin-room").emit("user:online", { userId });
     }
 
-    // Track oline user
-    const wasOffline = addOnlineUser(userId, socket.id);
-
-    // send user
+    /* const wasOffline = addOnlineUser(userId, socket.id);
     socket.emit("users:online", {
       userId: getOnlineUserIds(),
     });
-
-    //Only emit user:online when this is the user's first connection.
     if (wasOffline) {
       socket.broadcast.emit("user:online", {
         userId,
       });
     }
-
-    // Admin online count
     ioServer.to("admin-room").emit("user:count", {
       count: onlineUsers.size,
-    });
+    }); */
 
     // Chat handlers
     registerChatHandlers(socket, userId);
 
     // Disconnect socket
     socket.on("disconnect", () => {
+      if (role === "ADMIN") return;
+
+      if (removeOnlineUser(userId, socket.id)) {
+        ioServer.to("admin-room").emit("user:offline", { userId });
+      }
+    });
+    /*  socket.on("disconnect", () => {
       const wentOffline = removeOnlineUser(userId, socket.id);
 
       if (wentOffline) {
@@ -146,7 +149,7 @@ export const initializeSocket = (server: http.Server) => {
       ioServer.to("admin-room").emit("user:count", {
         count: onlineUsers.size,
       });
-    });
+    }); */
   });
 };
 
