@@ -3,7 +3,7 @@ import { Prisma } from "@prisma/client";
 import geoip from "geoip-lite";
 
 import prisma from "../prismaClient";
-import { AddressBookFilterSchema, AddressBookSchema, UpdateAddressBookSchema } from "../schemas/addressBook.schema";
+import { AddressBookFilterSchema, AddressBookSchema, idParamsSchema, UpdateAddressBookSchema } from "../schemas/addressBook.schema";
 import { countries } from "../utils/countries";
 import { buildPageMeta } from "../utils/pagination";
 
@@ -11,6 +11,12 @@ import { buildPageMeta } from "../utils/pagination";
 /* Types */
 /* -------------------------------------------------------------------------- */
 type AddressBookParams = { id: string };
+
+const findContactByEmail = (userId: string, email: string) =>
+  prisma.addressBook.findFirst({
+    where: { userId, email: { equals: email, mode: "insensitive" } },
+    select: { id: true },
+  });
 
 /* -------------------------------------------------------------------------- */
 /* GET ADDRESS BOOK */
@@ -29,60 +35,44 @@ export const getAddressBook = async (req: Request, res: Response) => {
     return;
   }
 
-  const parsedFilters = AddressBookFilterSchema.safeParse(req.query);
+  const parsed = AddressBookFilterSchema.safeParse(req.query);
 
-  if (!parsedFilters.success) {
-    res.status(400).json({
+  if (!parsed.success) {
+    return res.status(400).json({
       message: "Invalid filters",
-      errors: parsedFilters.error.flatten(),
+      errors: parsed.error.flatten().fieldErrors,
     });
-
-    return;
   }
 
-  const filters = parsedFilters.data;
+  const { search, sortBy, order, page, limit } = parsed.data;
 
-  const skip = (filters.page - 1) * filters.limit;
-
-  const where: Prisma.AddressBookWhereInput = { userId };
-
-  const search = filters.search?.trim();
-
-  if (search) {
-    where.OR = [
-      {
-        fullName: {
-          contains: search,
-          mode: "insensitive",
-        },
-      },
-      {
-        email: { contains: search, mode: "insensitive" },
-      },
-      {
-        address: { contains: search, mode: "insensitive" },
-      },
-    ];
-  }
+  const where: Prisma.AddressBookWhereInput = {
+    userId,
+    ...(search && {
+      OR: [
+        { fullName: { contains: search, mode: "insensitive" } },
+        { email: { contains: search, mode: "insensitive" } },
+        { address: { contains: search, mode: "insensitive" } },
+      ],
+    }),
+  };
 
   try {
     const [address, total] = await Promise.all([
       prisma.addressBook.findMany({
         where,
-        skip,
-        take: filters.limit,
         orderBy: {
-          [filters.sortBy]: filters.order,
+          [sortBy]: order,
         },
+        skip: (page - 1) * limit,
+        take: limit,
       }),
       prisma.addressBook.count({ where }),
     ]);
 
-    const meta = buildPageMeta(total, filters.page, filters.limit);
-
     res.status(200).json({
       address,
-      meta,
+      meta: buildPageMeta(total, page, limit),
     });
   } catch (error) {
     console.error("Failed to fetch address book:", error);
@@ -97,34 +87,27 @@ export const getAddressBook = async (req: Request, res: Response) => {
 /**
  *  Returns single address book belonging to the authenticated user
  * */
-export const getSingleAddressBook = async (req: Request<AddressBookParams>, res: Response): Promise<void> => {
+export const getSingleAddressBook = async (req: Request<AddressBookParams>, res: Response) => {
   const userId = req.user?.userId;
-  const { id } = req.params;
-
   if (!userId) {
-    res.status(401).json({
-      message: "Unauthorize",
-    });
-    return;
+    return res.status(401).json({ message: "Unauthorized" });
   }
 
+  const { id } = req.params;
   if (!id) {
-    res.status(400).json({
-      message: "Address book ID are required",
-    });
-    return;
+    return res.status(400).json({ message: "Address book ID are required" });
   }
+
   try {
     const address = await prisma.addressBook.findFirst({ where: { id, userId } });
     if (!address) {
-      res.status(404).json({ message: "Address book not found" });
-      return;
+      return res.status(404).json({ message: "Address book not found" });
     }
 
     res.status(200).json(address);
   } catch (error) {
     console.error("Failed to fetch address book entry:", error);
-    res.status(500).json({ message: "Internal server error" });
+    res.status(500).json({ message: "Could not load contact" });
   }
 };
 
@@ -135,25 +118,27 @@ export const getSingleAddressBook = async (req: Request<AddressBookParams>, res:
 /**
  * Create address book entry for the authenicated user
  */
-export const createAddressBook = async (req: Request, res: Response): Promise<void> => {
+export const createAddressBook = async (req: Request, res: Response) => {
   const userId = req.user?.userId;
 
   if (!userId) {
-    res.status(401).json({
+    return res.status(401).json({
       message: "Unauthorized",
     });
-    return;
   }
 
-  const parsedData = AddressBookSchema.safeParse(req.body);
-  if (!parsedData.success) {
-    res.status(400).json({ message: "Invalid address data", errors: parsedData.error.flatten() });
-    return;
+  const parsed = AddressBookSchema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ message: "Invalid address data", errors: parsed.error.flatten().fieldErrors });
   }
   try {
+    if (parsed.data.email && (await findContactByEmail(userId, parsed.data.email))) {
+      return res.status(409).json({ message: "Contact already exists in the address book" });
+    }
+
     const address = await prisma.addressBook.create({
       data: {
-        ...parsedData.data,
+        ...parsed.data,
         userId,
       },
     });
@@ -171,41 +156,41 @@ export const createAddressBook = async (req: Request, res: Response): Promise<vo
 /**
  * Updates an address belonging to the authenticated user.
  */
-export const updateAddressBook = async (req: Request<{ id: string }>, res: Response): Promise<void> => {
+export const updateAddressBook = async (req: Request<{ id: string }>, res: Response) => {
   const userId = req.user?.userId;
-  const { id } = req.params;
-
   if (!userId) {
-    res.status(401).json({ message: "Unauthorized" });
-    return;
+    return res.status(401).json({ message: "Unauthorized" });
   }
 
-  if (!id) {
-    res.status(400).json({
-      message: "Address book ID are required",
-    });
-    return;
+  const params = idParamsSchema.safeParse(req.params);
+  if (!params.success) return res.status(400).json({ message: "Invalid contact id" });
+
+  const parsed = UpdateAddressBookSchema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ message: "Invalid address data", errors: parsed.error.flatten().fieldErrors });
   }
 
-  const parsedData = UpdateAddressBookSchema.safeParse(req.body);
-  if (!parsedData.success) {
-    res.status(400).json({ message: "Invalid address data", errors: parsedData.error.flatten() });
-    return;
-  }
+  const { id } = params.data;
+  const data = parsed.data;
 
   try {
-    const address = await prisma.addressBook.findFirst({ where: { id, userId } });
+    const address = await prisma.addressBook.findFirst({ where: { id, userId }, select: { id: true } });
 
-    if (!address) {
-      res.status(404).json({
-        message: "Address book not found",
+    if (!address) return res.status(404).json({ message: "Address book not found" });
+
+    if (data.email) {
+      const dup = await prisma.addressBook.findFirst({
+        where: { userId, id: { not: id }, email: { equals: data.email, mode: "insensitive" } },
+        select: { id: true },
       });
-      return;
+      if (dup) {
+        return res.status(409).json({ message: "Contact with this email already exists" });
+      }
     }
 
     const updatedAddress = await prisma.addressBook.update({
       where: { id },
-      data: parsedData.data,
+      data,
     });
 
     res.status(200).json({
@@ -225,34 +210,20 @@ export const updateAddressBook = async (req: Request<{ id: string }>, res: Respo
 /**
  *  Delete address book belonging to the authenticated suer
  */
-export const deleteAddressBook = async (req: Request<AddressBookParams>, res: Response): Promise<void> => {
+export const deleteAddressBook = async (req: Request<AddressBookParams>, res: Response) => {
   const userId = req.user?.userId;
-  const { id } = req.params;
+  if (!userId) return res.status(401).json({ message: "Unauthorized" });
 
-  if (!userId) {
-    res.status(401).json({ message: "Unauthorized" });
-    return;
-  }
-
-  if (!id) {
-    res.status(400).json({ message: "Address book ID are required" });
-    return;
-  }
+  const params = idParamsSchema.safeParse(req.params);
+  if (!params.success) return res.status(400).json({ message: "Invalid contact id" });
 
   try {
-    const address = await prisma.addressBook.findFirst({ where: { id, userId } });
-    if (!address) {
-      res.status(404).json({ message: "Address book not found" });
-      return;
-    }
-
-    await prisma.addressBook.delete({
-      where: { id },
+    const result = await prisma.addressBook.deleteMany({
+      where: { id: params.data.id, userId },
     });
+    if (result.count === 0) return res.status(404).json({ message: "Contact not found" });
 
-    res.status(200).json({
-      message: `Address book by ${id} deleted successfully`,
-    });
+    res.status(204).send();
   } catch (error) {
     console.error("Failed to delete address book entry:", error);
     res.status(500).json({ message: "Internal server error" });
@@ -268,23 +239,20 @@ export const deleteAddressBook = async (req: Request<AddressBookParams>, res: Re
  * and returs corresponding contry information
  * */
 
-export const getCountryPhoneCode = async (req: Request, res: Response): Promise<void> => {
+export const getCountryPhoneCode = async (req: Request, res: Response) => {
   try {
-    const ip = req.headers["x-forwarded-for"]?.toString().split(",")[0] || req.ip || req.socket.remoteAddress || "";
-    console.log("IP: ", ip);
-    const geo = geoip.lookup(ip);
-    const countryCode = geo?.country || "US";
+    const ip = (req.ip ?? "").replace(/^::ffff:/, "");
+    const countryCode = geoip.lookup(ip)?.country ?? "US";
 
-    const country = countries.find((c) => c.code === countryCode);
+    const country = countries.find((c) => c.code === countryCode) ?? countries.find((c) => c.code === "US");
 
     if (!country) {
-      res.status(404).json({ message: "Country information not found" });
-      return;
+      return res.status(500).json({ message: "Could not detect country" });
     }
 
     res.status(200).json(country);
   } catch (error) {
     console.error("Failed to detect country:", error);
-    res.status(500).json({ message: "Internal server error" });
+    res.status(500).json({ message: "Could not detect country" });
   }
 };

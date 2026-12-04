@@ -2,6 +2,10 @@ import { z } from "zod";
 
 const StatusEnum = z.enum(["REGULAR", "IMPORTANT"]);
 
+export const idParamsSchema = z.object({
+  id: z.string().uuid(),
+});
+
 export const AddressBookSchema = z.object({
   fullName: z.string().min(1, "Full name is required"),
   email: z.string().email(),
@@ -23,11 +27,11 @@ export const AddressBookSchema = z.object({
  * Query params used for filtering and pagination
  */
 export const AddressBookFilterSchema = z.object({
-  search: z.string().trim().optional(),
-  page: z.coerce.number().optional().default(1),
-  limit: z.coerce.number().optional().default(12),
+  search: z.string().trim().max(100).optional(),
   order: z.enum(["asc", "desc"]).default("desc"),
   sortBy: z.enum(["createdAt"]).default("createdAt"),
+  page: z.coerce.number().int().min(1).default(1),
+  limit: z.coerce.number().int().min(1).max(50).default(12),
 });
 
 export const UpdateAddressBookSchema = AddressBookSchema.partial();
