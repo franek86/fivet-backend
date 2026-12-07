@@ -2,13 +2,13 @@
 import { PrismaClient, BrokerRequestStatus } from "@prisma/client";
 const prisma = new PrismaClient();
 
-import { getIO } from "./socket.service";
-
 import { logger } from "../config/logger";
 
 import { sendUserNotification } from "../controllers/notificationController";
 
 import { ConflictError, ForbiddenError, NotFoundError, ValidationError } from "../helpers/error.helpers";
+import { emitToRoom } from "../socket/emit";
+import { rooms } from "../socket/rooms";
 
 type UpdateBrokerRequestStatus = "ACCEPTED" | "REJECTED" | "CANCELLED";
 
@@ -23,6 +23,10 @@ type UpdateBrokerRequestParams = {
 /* SEND BROKER REQUEST SERVICE */
 /* -------------------------------------------------------------------------- */
 export const sendBrokerRequestToOwnerService = async (brokerId: string, ownerId: string) => {
+  if (brokerId === ownerId) {
+    throw new ValidationError("A broker cannot send a request to himself.");
+  }
+
   // 1. Validate broker
   const broker = await prisma.user.findUnique({
     where: {
@@ -32,20 +36,14 @@ export const sendBrokerRequestToOwnerService = async (brokerId: string, ownerId:
       id: true,
       role: true,
       fullName: true,
+      brokerProfile: { select: { verificationStatus: true } },
     },
   });
 
-  if (!broker) {
-    throw new NotFoundError("Broker not found");
-  }
-
-  if (broker.role !== "BROKER") {
-    throw new ForbiddenError("Only brokers can send owner requests");
-  }
-
-  // 2. Prevent self request
-  if (brokerId === ownerId) {
-    throw new ValidationError("A broker cannot send a request to himself.");
+  if (!broker) throw new NotFoundError("Broker not found");
+  if (broker.role !== "BROKER") throw new ForbiddenError("Only brokers can send owner requests");
+  if (broker.brokerProfile?.verificationStatus !== "VERIFIED") {
+    throw new ForbiddenError("Your broker account is not verified yet");
   }
 
   // 3. Validate owner
@@ -68,28 +66,28 @@ export const sendBrokerRequestToOwnerService = async (brokerId: string, ownerId:
     },
   });
 
-  if (!owner) {
-    throw new NotFoundError("Verified owner not found");
-  }
+  if (!owner) throw new NotFoundError("Verified owner not found");
 
   // 4. Check existing broker request
   const existingRequest = await prisma.brokerRequest.findFirst({
     where: {
       brokerId,
       ownerId,
-      status: BrokerRequestStatus.PENDING,
+      status: { in: [BrokerRequestStatus.PENDING, BrokerRequestStatus.ACCEPTED] },
     },
     select: {
       id: true,
+      status: true,
     },
   });
 
   if (existingRequest) {
-    throw new ConflictError("Request already pending");
+    throw new ConflictError(
+      existingRequest.status === BrokerRequestStatus.PENDING ? "Request already pending" : "Broker is already connected with this owner.",
+    );
   }
 
-  // 5. Check existing connection
-  const existingConnection = await prisma.brokerRequest.findFirst({
+  /*  const existingConnection = await prisma.brokerRequest.findFirst({
     where: {
       brokerId,
       ownerId,
@@ -102,7 +100,7 @@ export const sendBrokerRequestToOwnerService = async (brokerId: string, ownerId:
 
   if (existingConnection) {
     throw new ConflictError("Broker is already connected with this owner.");
-  }
+  } */
 
   // 6. Create request
   const brokerRequest = await prisma.brokerRequest.create({
@@ -111,7 +109,8 @@ export const sendBrokerRequestToOwnerService = async (brokerId: string, ownerId:
       ownerId,
       status: BrokerRequestStatus.PENDING,
     },
-    include: {
+    select: { id: true, status: true },
+    /*  include: {
       broker: {
         select: {
           id: true,
@@ -126,14 +125,14 @@ export const sendBrokerRequestToOwnerService = async (brokerId: string, ownerId:
           email: true,
         },
       },
-    },
+    }, */
   });
 
   // 7. Send notification
   try {
     await sendUserNotification(ownerId, `Broker "${broker.fullName}" wants to connect with you!`, "INFO");
 
-    const io = getIO();
+    /* const io = getIO();
 
     io.to(`user:${ownerId}`).emit("user:notification:new", {
       data: {
@@ -142,7 +141,7 @@ export const sendBrokerRequestToOwnerService = async (brokerId: string, ownerId:
         brokerId,
         ownerId,
       },
-    });
+    }); */
   } catch (error) {
     logger.error("Failed to send broker request notification");
   }
@@ -194,10 +193,10 @@ export const updateBrokerRequestService = async ({ id, brokerId, ownerId, status
   // 5.Accept status
   if (status === BrokerRequestStatus.ACCEPTED) {
     const result = await prisma.$transaction(async (tx) => {
-      const updatedRequest = await tx.brokerRequest.update({
-        where: { id: brokerRequest.id },
+      const updated = await tx.brokerRequest.updateMany({
+        where: { id: brokerRequest.id, ownerId, status: BrokerRequestStatus.PENDING },
         data: { status: BrokerRequestStatus.ACCEPTED },
-        include: {
+        /*  include: {
           broker: {
             select: {
               id: true,
@@ -212,30 +211,34 @@ export const updateBrokerRequestService = async ({ id, brokerId, ownerId, status
               email: true,
             },
           },
-        },
+        }, */
       });
+      if (updated.count === 0) throw new ConflictError("Request already handled.");
 
       // Create conversation for the newly accpeted
       const conversation = await tx.conversation.create({
         data: {
-          brokerId: updatedRequest.brokerId,
-          ownerId: updatedRequest.ownerId,
-          brokerRequestId: updatedRequest.id,
+          brokerId: brokerRequest.brokerId,
+          ownerId: brokerRequest.ownerId,
+          brokerRequestId: brokerRequest.id,
         },
       });
-      return { updatedRequest, conversation };
+      return { conversation };
     });
 
     // 6. DO TO: Notify
     try {
-      logger.info(`Broker request ${brokerRequest.id} accepted`);
+      await sendUserNotification(brokerRequest.brokerId, `${brokerRequest.owner.fullName} accepted your request`, "INFO");
+      emitToRoom(rooms.user(brokerRequest.brokerId), "conversation:new", {
+        id: result.conversation.id,
+      });
     } catch (error) {
       logger.error("Failed to send broker request accepted notification");
     }
 
     return {
       message: "Broker request accepted.",
-      brokerRequest: result.updatedRequest,
+      brokerRequest: { id: brokerRequest.id, status: BrokerRequestStatus.ACCEPTED },
       conversation: result.conversation,
     };
   }

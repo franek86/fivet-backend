@@ -7,27 +7,22 @@ import { AuthError, ValidationError } from "../helpers/error.helpers";
 /* -------------------------------------------------------------------------- */
 /* SEND BROKER REQUEST TO USER */
 /* -------------------------------------------------------------------------- */
-export const sendBrokerRequestToOwner = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+export const sendBrokerRequestToOwner = async (req: Request, res: Response, next: NextFunction) => {
   try {
     const brokerId = req.user?.userId;
-    if (!brokerId) {
-      throw new AuthError("Unauthorized");
+    if (!brokerId) throw new AuthError("Unauthorized");
+
+    const parsed = SendBrokerRequestSchema.safeParse(req.body);
+
+    if (!parsed.success) {
+      throw new ValidationError("Invalid broker request data", parsed.error.flatten().fieldErrors);
     }
 
-    const parsedData = SendBrokerRequestSchema.safeParse(req.body);
-
-    if (!parsedData.success) {
-      throw new ValidationError("Invalid broker request data");
-    }
-
-    const { ownerId } = req.body;
-
-    const assignment = await sendBrokerRequestToOwnerService(brokerId, ownerId);
+    const assignment = await sendBrokerRequestToOwnerService(brokerId, parsed.data.ownerId);
 
     res.status(201).json({
-      success: true,
-      message: "Request sent to owner successfully",
-      data: assignment,
+      id: assignment.id,
+      status: assignment.status,
     });
   } catch (error) {
     next(error);
@@ -37,27 +32,23 @@ export const sendBrokerRequestToOwner = async (req: Request, res: Response, next
 /* -------------------------------------------------------------------------- */
 /* UPDATE BROKER REQUEST */
 /* -------------------------------------------------------------------------- */
-export const editBrokerRequestToUser = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+export const editBrokerRequestToUser = async (req: Request, res: Response, next: NextFunction) => {
   try {
     const ownerId = req.user?.userId;
 
-    if (!ownerId) {
-      throw new AuthError("Unauthorized");
+    if (!ownerId) throw new AuthError("Unauthorized");
+
+    const parsed = EditBrokerRequestSchema.safeParse(req.body);
+
+    if (!parsed.success) {
+      throw new ValidationError("Invalid broker request data", parsed.error.flatten().fieldErrors);
     }
 
-    const parsedData = EditBrokerRequestSchema.safeParse(req.body);
-
-    if (!parsedData.success) {
-      throw new ValidationError("Invalid broker request data");
-    }
-
-    const { brokerId, id, status } = parsedData.data;
+    const { brokerId, id, status } = parsed.data;
 
     const result = await updateBrokerRequestService({ id, brokerId, ownerId, status });
 
     res.status(200).json({
-      success: true,
-      message: result.message,
       brokerRequest: result.brokerRequest,
       conversation: result.conversation,
     });

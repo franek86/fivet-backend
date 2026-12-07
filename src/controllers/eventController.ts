@@ -1,206 +1,184 @@
-import { NextFunction, Request, Response } from "express";
-import {
-  CreateEventInput,
-  CreateEventSchema,
-  EditEventInput,
-  EditEventSchema,
-  FilterEventQuery,
-  FilterEventSchema,
-} from "../schemas/event.schema";
+import { Request, Response } from "express";
+import { CreateEventSchema, EditEventSchema, FilterEventSchema, RecentEventsQuerySchema } from "../schemas/event.schema";
 import prisma from "../prismaClient";
 
-import { EventPriority, EventStatus, Prisma } from "@prisma/client";
-import { JwtPayload } from "jsonwebtoken";
+import { Prisma } from "@prisma/client";
+
+import { idParamsSchema } from "../schemas/addressBook.schema";
 
 /*  CREATE EVENT AUTH USER */
-export const createEvent = async (req: Request, res: Response): Promise<void> => {
+export const createEvent = async (req: Request, res: Response) => {
   const userId = req.user?.userId;
-  if (!userId) {
-    res.status(401).json({ message: "Unauthorized" });
-    return;
-  }
-  try {
-    const validate: CreateEventInput = CreateEventSchema.parse({ ...req.body, userId: userId });
+  if (!userId) return res.status(401).json({ message: "Unauthorized" });
 
-    const newEvent = await prisma.event.create({ data: { ...validate } });
-    res.status(201).json(newEvent);
+  const parsed = CreateEventSchema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({
+      message: "Invalid event data",
+      errors: parsed.error.flatten().fieldErrors,
+    });
+  }
+
+  try {
+    const event = await prisma.event.create({ data: { ...parsed.data, userId } });
+    res.status(201).json(event);
   } catch (error) {
-    console.error(error);
-    res.status(500).json({ message: "Internal server error" });
+    console.error("Failed to create event:", error);
+    res.status(500).json({ message: "Could not create event" });
   }
 };
 
 /* GET ALL EVENTS WITH PAGINATION AND FILTER */
-export const getAllEvents = async (req: Request, res: Response): Promise<void> => {
-  const { userId } = req.user as JwtPayload;
+export const getAllEvents = async (req: Request, res: Response) => {
+  const userId = req.user?.userId;
+  if (!userId) return res.status(404).json({ message: "User could not found" });
 
-  if (!userId) {
-    res.status(404).json({ message: "User could not found" });
+  const parsed = FilterEventSchema.safeParse(req.query);
+  if (!parsed.success) {
+    return res.status(400).json({ message: "Invalid filters", errors: parsed.error.flatten().fieldErrors });
   }
 
-  const parsedEventData = FilterEventSchema.safeParse(req.query);
-  if (!parsedEventData.success) {
-    res.status(400).json({ errors: parsedEventData.error.errors });
-    return;
-  }
+  const { pageNumber, pageSize, status, priority, startDate, endDate, search } = parsed.data;
 
-  const { pageNumber, pageSize, status, priority, startDate, endDate, search } = parsedEventData.data as FilterEventQuery;
-  const skip = (pageNumber - 1) * pageSize;
-
-  const where: Prisma.EventWhereInput = {};
-
-  if (userId) where.userId = userId;
-
-  if (status) where.status = status as EventStatus;
-  if (priority) where.priority = priority as EventPriority;
-
-  if (startDate && endDate) {
-    where.AND = [{ start: { lte: endDate } }, { end: { gte: startDate } }];
-  } else if (startDate) {
-    where.end = { gte: startDate };
-  } else if (endDate) {
-    where.start = { lte: endDate };
-  }
-
-  if (search) {
-    where.OR = [{ title: { contains: search, mode: "insensitive" } }, { description: { contains: search, mode: "insensitive" } }];
-  }
+  const where: Prisma.EventWhereInput = {
+    userId,
+    ...(status && { status }),
+    ...(priority && { priority }),
+    ...(startDate && { end: { gte: startDate } }),
+    ...(endDate && { start: { lte: endDate } }),
+    ...(search && {
+      OR: [{ title: { contains: search, mode: "insensitive" } }, { description: { contains: search, mode: "insensitive" } }],
+    }),
+  };
 
   try {
-    const events = await prisma.event.findMany({
-      where,
-      skip,
-      take: pageSize,
-      orderBy: { createdAt: "desc" },
+    const [events, total] = await Promise.all([
+      prisma.event.findMany({
+        where,
+        orderBy: [{ createdAt: "desc" }, { id: "asc" }],
+        skip: (pageNumber - 1) * pageSize,
+        take: pageSize,
+      }),
+      prisma.event.count({ where }),
+    ]);
+
+    res.status(200).json({
+      events,
+      page: pageNumber,
+      limit: pageSize,
+      total,
+      totalPages: Math.max(1, Math.ceil(total / pageSize)),
     });
-    const total = await prisma.event.count({ where });
-    res.status(200).json({ events, page: pageNumber, limit: pageSize, total, totalPages: Math.ceil(total / pageSize) });
   } catch (error) {
-    res.status(500).json({ message: "Internal server error" });
+    console.error("Failed to fetch events:", error);
+    res.status(500).json({ message: "Could not load events" });
   }
 };
 
 /* SINGLE EVENT */
-export const getSingleEvent = async (req: Request<{ id: string }>, res: Response, next: NextFunction) => {
-  const { id } = req.params;
-  if (!id) {
-    res.status(400).json({ message: "Event ID is required" });
-    return;
-  }
+export const getSingleEvent = async (req: Request, res: Response) => {
+  const userId = req.user?.userId;
+  if (!userId) return res.status(401).json({ message: "Unauthorized" });
+
+  const params = idParamsSchema.safeParse(req.id);
+  if (!params.success) return res.status(400).json({ message: "Invalid event id" });
 
   try {
-    const findEvent = await prisma.event.findUnique({ where: { id } });
-    if (!findEvent) {
-      res.status(404).json({ message: "Event could not found" });
-      return;
-    }
+    const event = await prisma.event.findUnique({ where: { id: params.data.id, userId } });
+    if (!event) return res.status(404).json({ message: "Event not found" });
 
-    res.status(200).json(findEvent);
+    res.status(200).json(event);
   } catch (error) {
-    next(error);
+    console.error("Failed to fetch event:", error);
+    res.status(500).json({ message: "Could not load event" });
   }
 };
 
 /* UPDATE EVENT BY ID */
-export const updateEventById = async (req: Request<{ id: string }>, res: Response): Promise<void> => {
-  const { id } = req.params;
-  if (!id) res.status(404).json({ message: "Event ID does not exists." });
-
+export const updateEventById = async (req: Request<{ id: string }>, res: Response) => {
   const userId = req.user?.userId;
-  if (!userId) {
-    res.status(404).json({ message: "Unauthorized" });
+  if (!userId) return res.status(401).json({ message: "Unauthorized" });
+
+  const params = idParamsSchema.safeParse(req.params);
+  if (!params.success) return res.status(400).json({ message: "Invalid event id" });
+
+  const parsed = EditEventSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ message: "Invalid event data", errors: parsed.error.flatten().fieldErrors });
     return;
   }
-
-  const parsedData = EditEventSchema.safeParse(req.body);
-  if (!parsedData.success) {
-    res.status(400).json({ errors: parsedData.error.errors });
-    return;
-  }
-
-  const updatedData: EditEventInput = parsedData.data;
 
   try {
-    const eventId = await prisma.event.findUnique({ where: { id } });
-    if (!eventId) {
-      res.status(404).json({ message: "Event is required" });
-      return;
-    }
-
-    const updateEvent = await prisma.event.update({
-      where: { id },
-      data: { ...updatedData, userId: userId },
+    const result = await prisma.event.updateMany({
+      where: { id: params.data.id, userId },
+      data: parsed.data,
     });
-    res.status(200).json(updateEvent);
+
+    if (result.count === 0) return res.status(404).json({ message: "Event not found" });
+
+    const event = await prisma.event.findFirst({
+      where: { id: params.data.id, userId },
+    });
+
+    res.status(200).json(event);
   } catch (error) {
-    console.log(error);
-    res.status(500).json({ message: "Internal server error" });
+    console.error("Failed to update event:", error);
+    res.status(500).json({ message: "Could not update event" });
   }
 };
 
 /* DELETE EVENT BY ID  */
-export const deleteEvent = async (req: Request<{ id: string }>, res: Response): Promise<void> => {
-  const { id } = req.params;
-  if (!id) {
-    res.status(401).json({ message: "Event id are required" });
-    return;
-  }
+export const deleteEvent = async (req: Request<{ id: string }>, res: Response) => {
+  const userId = req.user?.userId;
+  if (!userId) return res.status(401).json({ message: "Unauthorized" });
+
+  const params = idParamsSchema.safeParse(req.params);
+  if (!params.success) return res.status(400).json({ message: "Invalid event id" });
 
   try {
-    const findEventById = await prisma.event.findUnique({ where: { id } });
-    if (!findEventById) {
-      res.status(404).json({ message: "Event not found" });
-      return;
-    }
-
-    await prisma.event.delete({
-      where: { id },
+    const result = await prisma.event.deleteMany({
+      where: { id: params.data.id, userId },
     });
+    if (result.count === 0) return res.status(404).json({ message: "Event not found" });
 
-    res.status(200).json({
-      message: `Event by ${id} deleted successfully`,
-    });
+    res.status(204).send();
   } catch (error) {
-    res.status(500).json({ message: "Internal server error" });
+    console.error("Failed to delete event:", error);
+    res.status(500).json({ message: "Could not delete event" });
   }
 };
 
 /* CREATE LAST FIVE EVENETS AND FILTER BY DATE WHERE ID = USER ID */
-export const recentEvents = async (req: Request, res: Response, next: NextFunction) => {
-  const { userId } = req.user as JwtPayload;
-  if (!userId) {
-    res.status(404).json({ message: "User could not found." });
-    return;
+export const recentEvents = async (req: Request, res: Response) => {
+  const userId = req.user?.userId;
+  if (!userId) return res.status(401).json({ message: "Unauthorized" });
+
+  const parsed = RecentEventsQuerySchema.safeParse(req.query);
+  if (!parsed.success) {
+    return res.status(400).json({
+      message: "Invalid filters",
+      errors: parsed.error.flatten().fieldErrors,
+    });
   }
 
-  const parsedEventData = FilterEventSchema.safeParse(req.query);
-  if (!parsedEventData.success) {
-    res.status(400).json({ errors: parsedEventData.error.errors });
-    return;
-  }
+  const { startDate, endDate } = parsed.data;
 
-  const where: Prisma.EventWhereInput = {};
-  const { startDate, endDate } = parsedEventData.data as FilterEventQuery;
-
-  if (startDate && endDate) {
-    where.AND = [{ start: { lte: endDate } }, { end: { gte: startDate } }];
-  } else if (startDate) {
-    where.end = { gte: startDate };
-  } else if (endDate) {
-    where.start = { lte: endDate };
-  }
+  const where: Prisma.EventWhereInput = {
+    userId, // bezuvjetno
+    ...(startDate && { end: { gte: startDate } }),
+    ...(endDate && { start: { lte: endDate } }),
+  };
 
   try {
-    if (userId) where.userId = userId;
-
-    const data = await prisma.event.findMany({
+    const events = await prisma.event.findMany({
       where,
+      orderBy: [{ createdAt: "desc" }, { id: "asc" }],
       take: 7,
-      orderBy: { createdAt: "desc" },
     });
 
-    res.status(200).json(data);
+    res.status(200).json(events);
   } catch (error) {
-    next(error);
+    console.error("Failed to get recent events:", error);
+    res.status(500).json({ message: "Could not get recent events" });
   }
 };

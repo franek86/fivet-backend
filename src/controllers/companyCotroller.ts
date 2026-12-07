@@ -7,95 +7,92 @@ import cloudinary from "../config/cloudinary";
 import { uploadSingleFile } from "../services/cloundinary.service";
 
 /* get company profile */
-export const getCompanyProfile = async (req: Request, res: Response): Promise<void> => {
+export const getCompanyProfile = async (req: Request, res: Response) => {
   const userId = req.user?.userId;
-
-  if (!userId) {
-    logger.warn("User id missing");
-    throw new ValidationError("Unauthorize");
-  }
-
-  const data = await prisma.user.findUnique({
-    where: {
-      id: userId,
-    },
-    include: {
-      company: true,
-    },
-  });
-
-  res.status(200).json(data);
+  if (!userId) return res.status(401).json({ message: "Unauthorized" });
 
   try {
+    const user = await prisma.user.findUnique({
+      where: {
+        id: userId,
+      },
+      include: {
+        company: true,
+      },
+    });
+    if (!user?.company) {
+      return res.status(404).json({ message: "Company not found" });
+    }
+
+    res.status(200).json(user.company);
   } catch (error) {
-    console.error(error);
-    res.status(500).json({ message: "Internal server error" });
+    console.error("Failed to fetch company profile:", error);
+    res.status(500).json({ message: "Could not load company profile" });
   }
 };
 
 /* edit company profile */
-export const editCompnyProfile = async (req: Request, res: Response): Promise<void> => {
-  try {
-    const id = req.user?.userId;
+export const editCompnyProfile = async (req: Request, res: Response) => {
+  const userId = req.user?.userId;
+  if (!userId) return res.status(401).json({ message: "Unauthorized" });
 
-    const existingCompanyProfile = await prisma.user.findUnique({
-      where: { id },
+  const parsed = EditCompanySchema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ message: "Invalid company data", errors: parsed.error.flatten().fieldErrors });
+  }
+
+  let newLogo: { url: string; publicId: string } | null = null;
+
+  try {
+    const user = await prisma.user.findUnique({
+      where: { id: userId },
       include: {
         company: true,
       },
     });
 
-    if (!existingCompanyProfile?.company) {
-      logger.warn("Company not found");
-      throw new ValidationError("Not found");
-    }
-
-    const parsedData = EditCompanySchema.safeParse(req.body);
-    if (!parsedData.success) {
-      res.status(400).json({ errors: parsedData.error.errors });
-      return;
-    }
-
-    const company = existingCompanyProfile?.company;
-    let logoUrl = company.logo;
-    let logoPublicId = company.logoPublicId;
+    if (!user?.company) return res.status(404).json({ message: "Company not found" });
+    const { id: companyId, logoPublicId: oldPublicId } = user.company;
 
     /*
-     * Upload new logo if provided
+     * Upload new logo
      */
     if (req.file) {
-      const uploadedLogo = await uploadSingleFile(req.file.buffer, "companies/logos");
-
-      logoUrl = uploadedLogo.url;
-      logoPublicId = uploadedLogo.publicId;
-
-      /*
-       * Delete previous logo from Cloudinary
-       */
-      if (company.logoPublicId) {
-        try {
-          await cloudinary.uploader.destroy(company.logoPublicId);
-        } catch (error) {
-          logger.error("Failed to delete old company logo");
-        }
-      }
+      newLogo = await uploadSingleFile(req.file.buffer, "companies/logos");
     }
 
-    const updatedData = await prisma.company.update({
-      where: { id: existingCompanyProfile.company.id },
-      data: {
-        ...parsedData.data,
+    /*
+     * Update in database
+     */
+    let updated;
+    try {
+      updated = await prisma.company.update({
+        where: { id: companyId },
+        data: {
+          ...parsed.data,
+          ...(newLogo && {
+            logo: newLogo.url,
+            logoPublicId: newLogo.publicId,
+          }),
+        },
+      });
+    } catch (error) {
+      if (newLogo) {
+        await cloudinary.uploader.destroy(newLogo.publicId).catch(() => {});
+      }
+      throw error;
+    }
 
-        ...(req.file && {
-          logo: logoUrl,
-          logoPublicId,
-        }),
-      },
-    });
+    /*
+     * Delete previous logo from Cloudinary
+     */
+    if (newLogo && oldPublicId) {
+      cloudinary.uploader.destroy(oldPublicId).catch((err) => logger.error({ err }, "Failed to delete old company logo"));
+    }
 
-    res.status(200).json({ message: "Compoany profile updated", status: true, data: updatedData });
+    res.status(200).json({ data: updated });
   } catch (error) {
-    console.error(error);
-    res.status(500).json({ message: "Internal server error" });
+    console.error("Failed to update company profile:", error);
+    res.status(500).json({ message: "Could not update company profile" });
   }
 };
