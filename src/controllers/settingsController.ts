@@ -61,8 +61,9 @@ export const requestEmailChange = async (req: Request, res: Response, next: Next
     if (taken) throw new ValidationError("Email is already in use.");
 
     const otp = await createOTP(email);
-    await sendOtp(user.fullName, email, "user-activation-email", otp);
-
+    if (otp) {
+      await sendOtp(user.fullName, email, "user-activation-email", otp);
+    }
     res.status(200).json({ message: "OTP sent to the new email address." });
   } catch (error) {
     console.error(error);

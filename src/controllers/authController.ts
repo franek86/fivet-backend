@@ -4,8 +4,8 @@ import bcrypt from "bcryptjs";
 import prisma from "../prismaClient";
 
 import { sendOtp } from "../helpers/auth.helpers";
-import { AuthError, NotFoundError, ValidationError } from "../helpers/error.helpers";
-import { NotificationType } from "@prisma/client";
+import { AuthError, ConflictError, NotFoundError, ValidationError } from "../helpers/error.helpers";
+import { NotificationType, Prisma } from "@prisma/client";
 
 import { logger } from "../config/logger";
 import { formatDate } from "../helpers/date.helpers";
@@ -28,37 +28,36 @@ import {
   generateAccessToken,
   generatePasswordResetToken,
   generateRefreshToken,
+  hashFingerprint,
   verifyPasswordResetToken,
   verifyRefreshToken,
 } from "../services/token.service";
 
+const DUMMY_HASH = bcrypt.hashSync("dummy-password", 12);
+
 /* -------------------------------------------------------------------------- */
 /* REGISTER */
 /* -------------------------------------------------------------------------- */
-export const registerUser = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+export const registerUser = async (req: Request, res: Response, next: NextFunction) => {
   try {
-    const parsedData = RegisterUserSchema.safeParse(req.body);
-
-    if (!parsedData.success) {
-      return next(new ValidationError("Invalid registration data."));
+    const parsed = RegisterUserSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return next(new ValidationError("Invalid registration data.", parsed.error.flatten().fieldErrors));
     }
 
-    const { email, fullName } = parsedData.data;
+    const { email, fullName } = parsed.data;
 
     const existingUser = await prisma.user.findUnique({ where: { email } });
 
-    if (existingUser) {
-      throw new ValidationError("User already exists with this email");
+    if (!existingUser) {
+      const otp = await createOTP(email);
+      if (otp) {
+        await sendOtp(fullName, email, "user-activation-email", otp);
+        logger.info("Registration OTP sent");
+      }
     }
-
-    const otp = await createOTP(email);
-
-    await sendOtp(fullName, email, "user-activation-email", otp);
-
-    logger.info(`Registration OTP sent to ${email}`);
-
     res.status(200).json({
-      message: "OTP send to email. Please verify your account",
+      message: "If this email can be registered, an OTP has been sent.",
     });
   } catch (error) {
     next(error);
@@ -68,26 +67,20 @@ export const registerUser = async (req: Request, res: Response, next: NextFuncti
 /* -------------------------------------------------------------------------- */
 /* VERIFY USER */
 /* -------------------------------------------------------------------------- */
-export const verifyUser = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+export const verifyUser = async (req: Request, res: Response, next: NextFunction) => {
   try {
-    const parsedData = VerifyUserSchema.safeParse(req.body);
+    const parsed = VerifyUserSchema.safeParse(req.body);
 
-    if (!parsedData.success) {
-      return next(new ValidationError("Invalid verification data."));
+    if (!parsed.success) {
+      return next(new ValidationError("Invalid verification data.", parsed.error.flatten().fieldErrors));
     }
-    const { email, fullName, role, password, city, country, address, zipCode, companyName, companyRegistrationNumber, otp } =
-      parsedData.data;
 
-    const existingUser = await prisma.user.findUnique({ where: { email } });
-
-    if (existingUser) {
-      throw new ValidationError("User already exists.");
-    }
+    const { email, fullName, role, password, city, country, address, zipCode, companyName, companyRegistrationNumber, otp } = parsed.data;
 
     await verifyOtp(email, otp);
 
     //Hash password
-    const hashedPassword = await bcrypt.hash(password, 10);
+    const hashedPassword = await bcrypt.hash(password, 12);
 
     const newUser = await prisma.$transaction(async (tx) => {
       const company = await tx.company.create({
@@ -128,46 +121,11 @@ export const verifyUser = async (req: Request, res: Response, next: NextFunction
       return user;
     });
 
-    /* await prisma.otp.delete({
-      where: { email },
-    }); */
-
-    const accessToken = generateAccessToken({
-      id: newUser.id,
-      role: newUser.role,
-      /*  fullName: newUser.fullName,
-      subscription: newUser.subscription, */
-    });
-
+    const accessToken = generateAccessToken({ id: newUser.id, role: newUser.role });
     const refreshToken = generateRefreshToken(newUser.id);
 
     setCookie(res, "access_token", accessToken, 5 * 60 * 1000);
     setCookie(res, "refresh_token", refreshToken, 7 * 24 * 60 * 60 * 1000);
-
-    /* 
-    const admin = await prisma.user.findFirst({
-      where: { role: "ADMIN" },
-      select: {
-        id: true,
-        email: true,
-      },
-    });
-
-    const userLink = `${process.env.FRONTEND_URL}/admin/users/${newUser?.id}`;
-    const emailData = {
-      userName: newUser.fullName,
-      role: newUser.role,
-      createdAt: formatDate(newUser.createdAt.toISOString()),
-      reviewUrl: userLink,
-    };
-    const emailToSend = admin?.email ?? "";
-
-   
-    if (role !== "ADMIN" && admin) {
-      
-      await sendAdminNotification(admin.id, `New user created: ${newUser.fullName}`, NotificationType.INFO);
-      await sendEmail(emailToSend, "New User created", "user-notification-email", emailData);
-    } */
 
     logger.info(`User registered successfully: ${newUser.id}`);
 
@@ -178,6 +136,9 @@ export const verifyUser = async (req: Request, res: Response, next: NextFunction
 
     notifyAdminAboutNewUser(newUser).catch((err) => logger.error("Admin notify failed", err));
   } catch (error) {
+    if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2002") {
+      return next(new ConflictError("User already exists."));
+    }
     next(error);
   }
 };
@@ -185,31 +146,22 @@ export const verifyUser = async (req: Request, res: Response, next: NextFunction
 /* -------------------------------------------------------------------------- */
 /* LOGIN */
 /* -------------------------------------------------------------------------- */
-export const loginUser = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+export const loginUser = async (req: Request, res: Response, next: NextFunction) => {
   try {
-    const parsedData = LoginSchema.safeParse(req.body);
+    const parsed = LoginSchema.safeParse(req.body);
 
-    if (!parsedData.success) {
-      return next(new ValidationError("Invalid login credentials."));
+    if (!parsed.success) {
+      return next(new ValidationError("Invalid login credentials.", parsed.error.flatten().fieldErrors));
     }
 
-    const { email, password, rememberMe } = parsedData.data;
+    const { email, password, rememberMe } = parsed.data;
 
     const user = await prisma.user.findUnique({ where: { email } });
+    const validatePassword = await bcrypt.compare(password, user?.password ?? DUMMY_HASH);
 
-    if (!user) {
+    if (!user || !validatePassword) {
       throw new AuthError("Invalid credentials.");
     }
-
-    const validatePassword = await bcrypt.compare(password, user.password);
-
-    if (!validatePassword) {
-      throw new AuthError("Invalid credentials.");
-    }
-
-    /*  if (!user.isActive) {
-      throw new AuthError("Your account is inactive.");
-    } */
 
     await prisma.user.update({
       where: { id: user.id },
@@ -219,19 +171,11 @@ export const loginUser = async (req: Request, res: Response, next: NextFunction)
       },
     });
 
-    const accessToken = generateAccessToken({
-      id: user.id,
-      role: user.role,
-      /*  fullName: user.fullName,
-      subscription: user.subscription, */
-    });
-
-    const refreshExpiration = rememberMe ? "30d" : "7d";
-
-    const refreshToken = generateRefreshToken(user.id, refreshExpiration);
+    const accessToken = generateAccessToken({ id: user.id, role: user.role });
+    const refreshToken = generateRefreshToken(user.id, rememberMe ? "30d" : "7d");
 
     setCookie(res, "access_token", accessToken, 5 * 60 * 1000);
-    setCookie(res, "refresh_token", refreshToken, rememberMe ? 30 * 24 * 60 * 60 * 1000 : 7 * 24 * 60 * 60 * 1000);
+    setCookie(res, "refresh_token", refreshToken, (rememberMe ? 30 : 7) * 24 * 60 * 60 * 1000);
 
     res.json({
       message: "User loggedin successfully",
@@ -245,14 +189,19 @@ export const loginUser = async (req: Request, res: Response, next: NextFunction)
 /* -------------------------------------------------------------------------- */
 /* REFRESH TOKEN */
 /* -------------------------------------------------------------------------- */
-export const refreshToken = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+export const refreshToken = async (req: Request, res: Response, next: NextFunction) => {
   try {
     const token = req.cookies.refresh_token;
-
     if (!token) {
       throw new AuthError("No refresh token provided.");
     }
-    const decoded = verifyRefreshToken(token);
+
+    let decoded;
+    try {
+      decoded = verifyRefreshToken(token);
+    } catch {
+      throw new AuthError("Invalid refresh token.");
+    }
 
     const user = await prisma.user.findUnique({ where: { id: decoded.userId } });
 
@@ -260,13 +209,7 @@ export const refreshToken = async (req: Request, res: Response, next: NextFuncti
       throw new AuthError("Invalid refresh token.");
     }
 
-    const accessToken = generateAccessToken({
-      id: user.id,
-      role: user.role,
-      /*   fullName: user.fullName,
-      subscription: user.subscription, */
-    });
-
+    const accessToken = generateAccessToken({ id: user.id, role: user.role });
     setCookie(res, "access_token", accessToken, 5 * 60 * 1000);
 
     res.json({
@@ -281,13 +224,13 @@ export const refreshToken = async (req: Request, res: Response, next: NextFuncti
 /* -------------------------------------------------------------------------- */
 /* CURRENT USER */
 /* -------------------------------------------------------------------------- */
-export const userMe = async (req: Request, res: Response, next: NextFunction): Promise<any> => {
+export const userMe = async (req: Request, res: Response, next: NextFunction) => {
   try {
     const userId = req.user?.userId;
 
-    if (!userId) {
-      throw new AuthError("Unauthorized.");
-    }
+    if (!userId) throw new AuthError("Unauthorized.");
+
+    const role = req.user?.role;
 
     const user = await prisma.user.findUnique({
       where: { id: userId },
@@ -304,21 +247,19 @@ export const userMe = async (req: Request, res: Response, next: NextFunction): P
         isActive: true,
         avatar: true,
         company: true,
-        brokerProfile: req.user?.role === "BROKER" ? { select: { verificationStatus: true } } : false,
-
-        ownerProfile: req.user?.role === "OWNER" ? { select: { verificationStatus: true } } : false,
+        brokerProfile: role === "BROKER" ? { select: { verificationStatus: true } } : false,
+        ownerProfile: role === "OWNER" ? { select: { verificationStatus: true } } : false,
       },
     });
 
-    if (!user) {
-      throw new NotFoundError("User not found.");
-    }
+    if (!user) throw new AuthError("Unauthorized.");
+
+    const { brokerProfile, ownerProfile, ...rest } = user;
 
     return res.status(200).json({
-      ...user,
+      ...rest,
       avatar: user.avatar ?? "",
-      brokerProfile: { verificationStatus: user.brokerProfile?.verificationStatus ?? "PENDING" },
-      ownerProfile: { verificationStatus: user.ownerProfile?.verificationStatus ?? "PENDING" },
+      verificationStatus: brokerProfile?.verificationStatus ?? ownerProfile?.verificationStatus ?? null,
     });
   } catch (error) {
     next(error);
@@ -350,29 +291,27 @@ export const logout = async (req: Request, res: Response, next: NextFunction) =>
 /* -------------------------------------------------------------------------- */
 /* FORGET PASSWORD */
 /* -------------------------------------------------------------------------- */
-export const forgotPassword = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+export const forgotPassword = async (req: Request, res: Response, next: NextFunction) => {
   try {
-    const parsedData = ForgotPasswordSchema.safeParse(req.body);
-
-    if (!parsedData.success) {
-      return next(new ValidationError("Invalid email address."));
+    const parsed = ForgotPasswordSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return next(new ValidationError("Invalid email address.", parsed.error.flatten().fieldErrors));
     }
 
-    const { email } = parsedData.data;
-
+    const { email } = parsed.data;
     const user = await prisma.user.findUnique({ where: { email } });
 
-    if (!user) {
-      throw new ValidationError("User not found.");
+    if (user) {
+      // generate otp
+      const otp = await createOTP(email);
+      if (otp) {
+        await sendOtp(user.fullName, email, "forgot-password-email", otp).catch((err) =>
+          logger.error({ err }, "Forgot password email failed"),
+        );
+      }
     }
 
-    console.log("suer forget password ======== ", user);
-
-    // generate otp
-    const otp = await createOTP(email);
-    await sendOtp(user.fullName, email, "forgot-password-email", otp);
-
-    res.status(200).json({ message: "OTP send to email. Please verify your account." });
+    res.status(200).json({ message: "If an account exists for this email, an OTP has been sent." });
   } catch (error) {
     next(error);
   }
@@ -381,30 +320,27 @@ export const forgotPassword = async (req: Request, res: Response, next: NextFunc
 /* -------------------------------------------------------------------------- */
 /* VERIFY PASSWORD RESET OTP */
 /* -------------------------------------------------------------------------- */
-export const verifyForgotPassword = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+export const verifyForgotPassword = async (req: Request, res: Response, next: NextFunction) => {
   try {
-    const parsedData = VerifyOtpSchema.safeParse(req.body);
+    const parsed = VerifyOtpSchema.safeParse(req.body);
 
-    if (!parsedData.success) {
-      return next(new ValidationError("Invalid OTP data."));
+    if (!parsed.success) {
+      return next(new ValidationError("Invalid OTP data.", parsed.error.flatten().fieldErrors));
     }
 
-    const { email, otp } = parsedData.data;
+    const { email, otp } = parsed.data;
+    await verifyOtp(email, otp);
 
     const user = await prisma.user.findUnique({
       where: { email },
-      select: { id: true },
+      select: { id: true, password: true },
     });
 
-    if (!user) {
-      throw new NotFoundError("User not found.");
-    }
+    if (!user) throw new ValidationError("Invalid or expired code.");
 
-    await verifyOtp(email, otp);
+    const resetToken = generatePasswordResetToken(user.id, user.password);
 
-    const resetToken = generatePasswordResetToken(user.id);
-
-    res.status(200).json({ message: "OTP verified. You can reset you password", resetToken });
+    res.status(200).json({ resetToken });
   } catch (error) {
     next(error);
   }
@@ -413,40 +349,41 @@ export const verifyForgotPassword = async (req: Request, res: Response, next: Ne
 /* -------------------------------------------------------------------------- */
 /* RESET PASSWORD */
 /* -------------------------------------------------------------------------- */
-export const resetUserPassword = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+export const resetUserPassword = async (req: Request, res: Response, next: NextFunction) => {
   try {
-    const parsedData = ResetPasswordSchema.safeParse(req.body);
+    const parsed = ResetPasswordSchema.safeParse(req.body);
 
-    if (!parsedData.success) {
-      return next(new ValidationError("Invalid password reset data."));
+    if (!parsed.success) {
+      return next(new ValidationError("Invalid password reset data.", parsed.error.flatten().fieldErrors));
     }
 
-    const { resetToken, newPassword } = parsedData.data;
+    const { resetToken, newPassword } = parsed.data;
 
-    const decoded = verifyPasswordResetToken(resetToken);
+    let decoded;
+    try {
+      decoded = verifyPasswordResetToken(resetToken);
+    } catch (error) {
+      throw new AuthError("Invalid or expired reset token.");
+    }
+
     if (decoded.purpose !== "password-reset") {
       throw new AuthError("Invalid password reset token.");
     }
 
     const user = await prisma.user.findUnique({ where: { id: decoded.userId } });
 
-    if (!user) {
+    if (!user || decoded.pv !== hashFingerprint(user.password)) {
       throw new NotFoundError("User not found.");
     }
 
     //compare new password with the existing one
-    const isSamePassword = await bcrypt.compare(newPassword, user.password);
-
-    if (isSamePassword) {
+    if (await bcrypt.compare(newPassword, user.password)) {
       throw new ValidationError("New password cannot be the same as the old password.");
     }
 
-    //hash new password
-    const hashPassword = await bcrypt.hash(newPassword, 10);
-
     await prisma.user.update({
       where: { id: user.id },
-      data: { password: hashPassword },
+      data: { password: await bcrypt.hash(newPassword, 12) },
     });
 
     res.status(200).json({ message: "Password reset successfully!" });
@@ -477,16 +414,23 @@ const notifyAdminAboutNewUser = async (user: { id: string; fullName: string; rol
   });
 
   if (!admin) {
+    logger.warn("No admin found, new user notification skipped");
     return;
   }
 
-  const reviewUrl = `${process.env.FRONTEND_URL}/admin/users/${user.id}`;
-  await sendAdminNotification(`New user created: ${user.fullName}`, NotificationType.INFO);
+  const results = await Promise.allSettled([
+    sendAdminNotification(`New user created: ${user.fullName}`, NotificationType.INFO),
+    sendEmail(admin.email, "New User created", "user-notification-email", {
+      userName: user.fullName,
+      role: user.role,
+      createdAt: formatDate(user.createdAt.toISOString()),
+      reviewUrl: `${process.env.FRONTEND_URL}/admin/users/${user.id}`,
+    }),
+  ]);
 
-  await sendEmail(admin.email, "New User created", "user-notification-email", {
-    userName: user.fullName,
-    role: user.role,
-    createdAt: formatDate(user.createdAt.toISOString()),
-    reviewUrl,
-  });
+  for (const r of results) {
+    if (r.status === "rejected") {
+      logger.error({ err: r.reason }, "Admin notification step failed");
+    }
+  }
 };

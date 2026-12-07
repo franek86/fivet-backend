@@ -4,7 +4,7 @@ import { generateOtp } from "../helpers/generateOtp.helpers";
 import { ValidationError } from "../helpers/error.helpers";
 
 const OTP_EXPIRATION_MS = 5 * 60 * 1000;
-const RESEND_COOLDOWN_MS = 60 * 1000;
+const COOLDOWN_MS = 60 * 1000;
 const MAX_ATTEMPTS = 5;
 
 /**
@@ -12,25 +12,34 @@ const MAX_ATTEMPTS = 5;
  * Exisiting OTP are removed first so that only the latest
  * vrification code remains valid
  */
-export const createOTP = async (email: string): Promise<string> => {
+export const createOTP = async (email: string): Promise<string | null> => {
   const existing = await prisma.otp.findUnique({ where: { email } });
-  if (existing && existing.expiresAt.getTime() - Date.now() > OTP_EXPIRATION_MS - RESEND_COOLDOWN_MS) {
-    throw new ValidationError("Please wait a minute before requesting a new code.");
+
+  if (existing && existing.expiresAt.getTime() - Date.now() > OTP_EXPIRATION_MS - COOLDOWN_MS) {
+    return null;
   }
 
-  await prisma.otp.deleteMany({
+  const otp = generateOtp(6);
+  const expiresAt = new Date(Date.now() + OTP_EXPIRATION_MS);
+
+  await prisma.otp.upsert({
+    where: { email },
+    create: { email, otp, expiresAt },
+    update: { otp, expiresAt, attempts: 0 },
+  });
+
+  /*  await prisma.otp.deleteMany({
     where: { email },
   });
 
-  const otp = generateOtp(6);
 
   await prisma.otp.create({
     data: {
       email,
       otp,
-      expiresAt: new Date(Date.now() + OTP_EXPIRATION_MS),
+      expiresAt
     },
-  });
+  }); */
 
   return otp;
 };

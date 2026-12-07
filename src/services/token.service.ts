@@ -1,15 +1,16 @@
 import jwt from "jsonwebtoken";
+import crypto from "crypto";
 
 type TokenUserType = {
   id: string;
   role: string;
-  /*  fullName: string;
-  subscription: string; */
 };
 
 type RefreshTokenPayload = {
   userId: string;
 };
+
+type ResetPayload = { userId: string; purpose: "password-reset"; pv: string };
 
 /**
  * Create short-lived access token
@@ -20,8 +21,6 @@ export const generateAccessToken = (user: TokenUserType): string => {
     {
       userId: user.id,
       role: user.role,
-      /* fullName: user.fullName,
-      subscription: user.subscription, */
     },
     process.env.JWT_SECRET as string,
     { expiresIn: "5m" },
@@ -38,6 +37,9 @@ export const generateRefreshToken = (userId: string, expiresIn: "7d" | "30d" = "
   });
 };
 
+export const hashFingerprint = (passwordHash: string): string =>
+  crypto.createHash("sha256").update(passwordHash).digest("hex").slice(0, 16);
+
 /**
  * Verify refresh token
  */
@@ -49,13 +51,15 @@ export const verifyRefreshToken = (token: string): RefreshTokenPayload => {
  * Creates a short-lived token used only after a successfull
  * password-reset OTP verification
  */
-export const generatePasswordResetToken = (userId: string): string => {
-  return jwt.sign({ userId, purpose: "password-reset" }, process.env.RESET_SECRET as string, { expiresIn: "10m" });
+export const generatePasswordResetToken = (userId: string, passwordHash: string): string => {
+  return jwt.sign({ userId, purpose: "password-reset", pv: hashFingerprint(passwordHash) }, process.env.RESET_SECRET as string, {
+    expiresIn: "10m",
+  });
 };
 
 /**
  * Verify token for password reset OTP
  */
-export const verifyPasswordResetToken = (token: string): { userId: string; purpose: string } => {
-  return jwt.verify(token, process.env.RESET_SECRET as string) as { userId: string; purpose: string };
+export const verifyPasswordResetToken = (token: string): ResetPayload => {
+  return jwt.verify(token, process.env.RESET_SECRET as string) as ResetPayload;
 };
