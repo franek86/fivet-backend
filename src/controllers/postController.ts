@@ -2,12 +2,19 @@ import { Request, Response } from "express";
 import prisma from "../prismaClient";
 import cloudinary from "../config/cloudinary";
 
-import { BlogFilterSchema, CreatePostSchema, UpdatePostSchema } from "../schemas/blog.schema";
+import {
+  CreatePostSchema,
+  DashboardBlogFilterSchema,
+  idParamsSchema,
+  PublicBlogFilterSchema,
+  SlugParamsSchema,
+  UpdatePostSchema,
+} from "../schemas/blog.schema";
 
 import { uploadSingleFile } from "../services/cloundinary.service";
-import { buildPageMeta, parsePagination } from "../utils/pagination";
-import { parseSortBy } from "../helpers/sort.helpers";
-import { blogFilters } from "../utils/blogFilters";
+import { buildPageMeta } from "../utils/pagination";
+import { blogFilters, publicBlogFilters } from "../utils/blogFilters";
+import { Prisma } from "@prisma/client";
 
 const parseJsonField = (value: unknown) => {
   if (typeof value !== "string") return value;
@@ -24,54 +31,44 @@ type BlogFliesType = {
   gallery?: Express.Multer.File[];
 };
 
-type GalleryMeta = {
-  alt?: string;
-};
-
-type ExistingImagesMeta = {
-  id: string;
-  alt?: string;
-};
-
 /*
  * Create post - admin only
  */
-export const createPost = async (req: Request, res: Response): Promise<void> => {
+export const createPost = async (req: Request, res: Response) => {
   const userId = req.user?.userId;
-  if (!userId) {
-    res.status(401).json({ message: "Unauthorize" });
-    return;
+  if (!userId) return res.status(401).json({ message: "Unauthorize" });
+
+  const parsed = CreatePostSchema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({
+      message: "Invalid post data",
+      errors: parsed.error.flatten().fieldErrors,
+    });
   }
 
+  const data = parsed.data;
+  const files = (req.files || {}) as BlogFliesType;
+  const banner = files.bannerImage?.[0];
+  const gallery = files.gallery || [];
+  const uploadedIds: string[] = [];
+
   try {
-    const files = (req.files || {}) as BlogFliesType;
-
-    const validatedData = CreatePostSchema.safeParse(req.body);
-
-    if (!validatedData.success) {
-      res.status(400).json({
-        message: "Validation failed",
-        errors: validatedData.error.flatten(),
-      });
-      return;
-    }
-    const data = validatedData.data;
-
-    const banner = files?.bannerImage?.[0];
-    const gallery = files?.gallery || [];
-
     //Banner image
     let bannerImage: string | null = null;
     let bannerPublicId: string | null = null;
+
     if (banner) {
       const result = await uploadSingleFile(banner.buffer, "posts/bannerImage");
-
+      uploadedIds.push(result.publicId);
       bannerImage = result.url;
       bannerPublicId = result.publicId;
     }
 
+    const settled = await Promise.allSettled(gallery.map((img) => uploadSingleFile(img.buffer, "posts/blogGallery")));
+
     //Gallery images
-    const galleryImages = await Promise.all(
+    const galleryImages: { url: string; publicId: string }[] = [];
+    /* const galleryImages = await Promise.all(
       gallery.map(async (image) => {
         const result = await uploadSingleFile(image.buffer, "posts/blogGallery");
 
@@ -80,7 +77,17 @@ export const createPost = async (req: Request, res: Response): Promise<void> => 
           publicId: result.publicId,
         };
       }),
-    );
+    ); */
+
+    for (const s of settled) {
+      if (s.status === "fulfilled") {
+        uploadedIds.push(s.value.publicId);
+        galleryImages.push({ url: s.value.url, publicId: s.value.publicId });
+      }
+    }
+    if (galleryImages.length !== gallery.length) {
+      throw new Error("Gallery upload failed");
+    }
 
     const publishedAt = data.publishedAt ?? (data.status === "PUBLISHED" ? new Date() : null);
 
@@ -111,8 +118,7 @@ export const createPost = async (req: Request, res: Response): Promise<void> => 
 
         gallery: {
           create: galleryImages.map((img, index) => ({
-            url: img.url,
-            publicId: img.publicId,
+            ...img,
             alt: data.gallery?.[index]?.alt ?? null,
             order: index,
           })),
@@ -126,35 +132,34 @@ export const createPost = async (req: Request, res: Response): Promise<void> => 
 
     res.status(201).json({ message: "Post successfully created", newPost });
   } catch (error) {
-    console.error(error);
-    res.status(500).json({ message: "Internal server error" });
+    await Promise.allSettled(uploadedIds.map((id) => cloudinary.uploader.destroy(id)));
+
+    if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2002") {
+      return res.status(409).json({ message: "A post with this slug already exists" });
+    }
+    console.error("Failed to create post:", error);
+    res.status(500).json({ message: "Could not create post" });
   }
 };
 
 /* get all blog lists */
 export const getAllPosts = async (req: Request, res: Response) => {
+  const result = DashboardBlogFilterSchema.safeParse(req.query);
+
+  if (!result.success) {
+    return res.status(400).json({
+      message: "Invalid filters",
+      errors: result.error.flatten().fieldErrors,
+    });
+  }
+  const filters = result.data;
+  const where = blogFilters(filters);
+
   try {
-    const result = BlogFilterSchema.safeParse(req.query);
-
-    if (!result.success) {
-      res.status(400).json({
-        message: "Invalid filters",
-        errors: result.error.flatten(),
-      });
-
-      return;
-    }
-
-    const filters = result.data;
-
-    const whereCondition = blogFilters(filters);
-
-    const skip = (filters.page - 1) * filters.limit;
-
     const [posts, totalPosts] = await Promise.all([
       prisma.post.findMany({
-        where: whereCondition,
-        skip,
+        where,
+        skip: (filters.page - 1) * filters.limit,
         take: filters.limit,
         orderBy: { [filters.sortBy]: filters.order },
         select: {
@@ -172,7 +177,7 @@ export const getAllPosts = async (req: Request, res: Response) => {
           createdAt: true,
         },
       }),
-      prisma.post.count({ where: whereCondition }),
+      prisma.post.count({ where }),
     ]);
 
     const meta = buildPageMeta(totalPosts, filters.page, filters.limit);
@@ -182,30 +187,49 @@ export const getAllPosts = async (req: Request, res: Response) => {
       blogs: posts,
     });
   } catch (error) {
-    console.error(error);
-    res.status(500).json({ message: "Internal server error" });
+    console.error("Failed to fetch posts:", error);
+    res.status(500).json({ message: "Could not load posts" });
   }
 };
 
 /* get only published blogs */
 export const getPublishedPosts = async (req: Request, res: Response) => {
+  const parsed = PublicBlogFilterSchema.safeParse(req.query);
+  if (!parsed.success) {
+    return res.status(400).json({
+      message: "Invalid query",
+      errors: parsed.error.flatten().fieldErrors,
+    });
+  }
+
+  const filters = parsed.data;
+
+  const where = publicBlogFilters(filters);
+
   try {
-    const { page, skip, limit } = parsePagination(req.query);
-
-    const { sortBy } = req.query;
-    const orderBy = parseSortBy(sortBy as string, ["status", "views", "createdAt"], { createdAt: "desc" });
-
     const [posts, totalPosts] = await Promise.all([
       prisma.post.findMany({
-        skip,
-        take: limit,
-        orderBy,
-        where: { status: "PUBLISHED" },
+        where,
+        orderBy: [{ [filters.sortBy]: "desc" }, { id: "asc" }],
+        skip: (filters.page - 1) * filters.limit,
+        take: filters.limit,
+        select: {
+          id: true,
+          title: true,
+          slug: true,
+          subTitle: true,
+          shortDescription: true,
+          bannerImage: true,
+          bannerImageAlt: true,
+          publishedAt: true,
+          tags: true,
+          category: { select: { title: true, slug: true } },
+        },
       }),
-      prisma.ship.count(),
+      prisma.post.count({ where }),
     ]);
 
-    const meta = buildPageMeta(totalPosts, page, limit);
+    const meta = buildPageMeta(totalPosts, filters.page, filters.limit);
 
     res.status(200).json({
       meta,
@@ -221,28 +245,45 @@ export const getPublishedPosts = async (req: Request, res: Response) => {
   GET SINGLE BLOG BY SLUG 
   PUBLIC
 */
-export const getSinglePostBySlug = async (req: Request<{ slug: string }>, res: Response): Promise<any> => {
-  const { slug } = req.params;
-  if (!slug) return res.status(404).json({ message: "Post slug not exists" });
+export const getSinglePostBySlug = async (req: Request, res: Response) => {
+  const params = SlugParamsSchema.safeParse(req.params);
+  if (!params.success) return res.status(404).json({ message: "Post not found" });
+
   try {
-    const currentBlog = await prisma.post.findUnique({
-      where: { slug, status: "PUBLISHED" },
-      include: {
-        category: true,
+    const post = await prisma.post.findFirst({
+      where: {
+        slug: params.data.slug,
+        status: "PUBLISHED",
+        publishedAt: { lte: new Date() },
+      },
+      select: {
+        id: true,
+        title: true,
+        slug: true,
+        subTitle: true,
+        shortDescription: true,
+        content: true,
+        bannerImage: true,
+        bannerImageAlt: true,
+        publishedAt: true,
+        tags: true,
+        metaTitle: true,
+        metaDescription: true,
+        ogImage: true,
+        canonicalUrl: true,
+        category: { select: { title: true, slug: true } },
+        gallery: {
+          select: { id: true, url: true, alt: true, order: true },
+          orderBy: { order: "asc" },
+        },
       },
     });
-    if (!currentBlog) {
-      res.status(404).json({
-        success: false,
-        message: "Blog not found",
-      });
 
-      return;
-    }
-
-    res.status(200).json(currentBlog);
+    if (!post) return res.status(404).json({ message: "Post not found" });
+    res.status(200).json(post);
   } catch (error) {
-    res.status(500).json({ message: "Internal server error" });
+    console.error("Failed to fetch post by slug:", error);
+    res.status(500).json({ message: "Could not load post" });
   }
 };
 
@@ -250,80 +291,60 @@ export const getSinglePostBySlug = async (req: Request<{ slug: string }>, res: R
   GET SINGLE BLOG BY SLUG 
   PROTECTED
 */
-export const getSinglePostBySlugProtected = async (req: Request<{ slug: string }>, res: Response): Promise<any> => {
-  const { slug } = req.params;
-  if (!slug) return res.status(404).json({ message: "Post slug not exists" });
+export const getSinglePostBySlugProtected = async (req: Request, res: Response) => {
+  const params = SlugParamsSchema.safeParse(req.params);
+  if (!params.success) return res.status(404).json({ message: "Post not found" });
+
   try {
-    const currentBlog = await prisma.post.findUnique({
-      where: { slug },
+    const post = await prisma.post.findUnique({
+      where: { slug: params.data.slug },
       include: {
-        gallery: true,
         category: true,
+        gallery: { orderBy: { order: "asc" } },
       },
     });
-    if (!currentBlog) {
-      res.status(404).json({
-        success: false,
-        message: "Blog not found",
-      });
+    if (!post) return res.status(404).json({ message: "Post not found" });
 
-      return;
-    }
-
-    res.status(200).json(currentBlog);
+    res.status(200).json(post);
   } catch (error) {
-    res.status(500).json({ message: "Internal server error" });
+    console.error("Failed to fetch post (admin):", error);
+    res.status(500).json({ message: "Could not load post" });
   }
 };
 
 /* 
 DELETE POST BY ID 
 */
-export const deletePost = async (req: Request<{ id: string }>, res: Response): Promise<void> => {
-  const { id } = req.params;
+export const deletePost = async (req: Request<{ id: string }>, res: Response) => {
+  const params = idParamsSchema.safeParse(req.params);
+  if (!params.success) return res.status(400).json({ message: "Invalid post id" });
 
   try {
-    const currentPost = await prisma.post.findUnique({
-      where: { id },
-      include: {
-        gallery: true,
+    const post = await prisma.post.findUnique({
+      where: { id: params.data.id },
+      select: {
+        bannerPublicId: true,
+        gallery: { select: { publicId: true } },
       },
     });
+    if (!post) return res.status(404).json({ message: "Post not found" });
 
-    if (!currentPost) {
-      res.status(404).json({ message: "Post not found" });
-    }
+    const publicIds = [post.bannerPublicId, ...post.gallery.map((img) => img.publicId)].filter((id): id is string => Boolean(id));
 
-    const galleryPublicIds = currentPost?.gallery?.map((img: any) => img.publicId).filter(Boolean) || [];
-    const bannerPublicId = currentPost?.bannerPublicId;
+    await prisma.post.delete({ where: { id: params.data.id } });
 
-    const allPublicIds = [...galleryPublicIds, bannerPublicId];
-
-    // Delete only existing assets
-    await Promise.all(
-      allPublicIds.map(async (publicId) => {
-        try {
-          const result = await cloudinary.uploader.destroy(publicId);
-
-          // Cloudinary returns "not found" if asset doesn't exist
-          if (result.result !== "ok" && result.result !== "not found") {
-            console.error(`Failed to delete ${publicId}`, result);
-          }
-        } catch (error) {
-          console.error(`Error deleting ${publicId}`, error);
+    Promise.allSettled(publicIds.map((id) => cloudinary.uploader.destroy(id))).then((results) => {
+      results.forEach((r, i) => {
+        if (r.status === "rejected") {
+          console.error(`Failed to delete Cloudinary asset ${publicIds[i]}`, r.reason);
         }
-      }),
-    );
-
-    await prisma.post.delete({
-      where: { id },
+      });
     });
 
-    res.status(200).json({
-      message: "Post deleted successfully",
-    });
+    res.status(204).send();
   } catch (error) {
-    res.status(500).json({ message: "Internal server error" });
+    console.error("Failed to delete post:", error);
+    res.status(500).json({ message: "Could not delete post" });
   }
 };
 
@@ -331,67 +352,63 @@ export const deletePost = async (req: Request<{ id: string }>, res: Response): P
   PROTECTED - ADMIN ONLY
 */
 
-export const updatePost = async (req: Request, res: Response): Promise<void> => {
+export const updatePost = async (req: Request, res: Response) => {
   const userId = req.user?.userId;
-  const id = req.params.id as string;
+  if (!userId) return res.status(401).json({ message: "Unauthorized" });
 
-  if (!userId) {
-    res.status(401).json({ message: "Unauthorized" });
-    return;
-  }
+  const params = idParamsSchema.safeParse(req.params);
+  if (!params.success) return res.status(400).json({ message: "Invalid post id" });
 
-  const uploadedPublicIds: string[] = [];
+  const id = params.data.id;
 
+  let body;
   try {
-    // 1. Find existing post
-    const existingPost = await prisma.post.findUnique({
-      where: { id },
-      include: { gallery: true },
-    });
-
-    if (!existingPost) {
-      res.status(404).json({ message: "Post not found" });
-      return;
-    }
-
-    // 2. Parse JSON fields from FormData
-    const body = {
+    body = {
       ...req.body,
       deleteImageIds: parseJsonField(req.body.deleteImageIds ?? "[]"),
       existingImagesMeta: parseJsonField(req.body.existingImagesMeta ?? "[]"),
       galleryMeta: parseJsonField(req.body.galleryMeta ?? "[]"),
     };
+  } catch {
+    return res.status(400).json({ message: "Invalid JSON field" });
+  }
 
-    // 3. Validate
-    const validatedData = UpdatePostSchema.safeParse(body);
+  const parsed = UpdatePostSchema.safeParse(body);
+  if (!parsed.success) {
+    return res.status(400).json({
+      message: "Invalid post data",
+      errors: parsed.error.flatten().fieldErrors,
+    });
+  }
+  const data = parsed.data;
 
-    if (!validatedData.success) {
-      res.status(400).json({
-        message: "Validation failed",
-        errors: validatedData.error.flatten(),
-      });
-      return;
-    }
+  const uploadedPublicIds: string[] = [];
 
-    const data = validatedData.data;
+  try {
+    // Find existing post
+    const existingPost = await prisma.post.findUnique({
+      where: { id },
+      include: { gallery: true },
+    });
 
-    // 4. Get uploaded files
+    if (!existingPost) return res.status(404).json({ message: "Post not found" });
+
+    // Get uploaded files
     const files = (req.files || {}) as BlogFliesType;
 
     const banner = files.bannerImage?.[0];
     const gallery = files.gallery ?? [];
 
-    // 5. Upload new banner
+    // Upload new banner
     let newBanner = null;
 
     if (banner) {
       const result = await uploadSingleFile(banner.buffer, "posts/bannerImage");
-
       newBanner = result;
       uploadedPublicIds.push(result.publicId);
     }
 
-    // 6. Upload new gallery images
+    // Upload new gallery images
     const newGalleryImages = await Promise.all(
       gallery.map(async (image, index) => {
         const result = await uploadSingleFile(image.buffer, "posts/blogGallery");
@@ -407,12 +424,11 @@ export const updatePost = async (req: Request, res: Response): Promise<void> => 
       }),
     );
 
-    // 7. Find images to delete
+    // Find images to delete
     const deleteImageIds = data.deleteImageIds ?? [];
-
     const imagesToDelete = existingPost.gallery.filter((image) => deleteImageIds.includes(image.id));
 
-    // 8. Update post
+    // uodate post
     const updatedPost = await prisma.$transaction(async (tx) => {
       await tx.post.update({
         where: { id },
@@ -496,26 +512,27 @@ export const updatePost = async (req: Request, res: Response): Promise<void> => 
       });
     });
 
-    // 9. Delete old Cloudinary images
+    uploadedPublicIds.length = 0;
+
     const oldPublicIds = [
       ...(newBanner && existingPost.bannerPublicId ? [existingPost.bannerPublicId] : []),
       ...imagesToDelete.map((image) => image.publicId),
     ].filter((publicId): publicId is string => Boolean(publicId));
 
-    await Promise.allSettled(oldPublicIds.map((publicId) => cloudinary.uploader.destroy(publicId)));
+    await Promise.allSettled(oldPublicIds.map((p) => cloudinary.uploader.destroy(p)));
 
     res.status(200).json({
       message: "Post updated successfully",
       updatedPost,
     });
   } catch (error) {
-    console.error(error);
+    await Promise.allSettled(uploadedPublicIds.map((p) => cloudinary.uploader.destroy(p)));
 
-    // Cleanup newly uploaded images if update fails
-    await Promise.allSettled(uploadedPublicIds.map((publicId) => cloudinary.uploader.destroy(publicId)));
-
-    res.status(500).json({
-      message: "Internal server error",
-    });
+    if (error instanceof Prisma.PrismaClientKnownRequestError) {
+      if (error.code === "P2002") return res.status(409).json({ message: "A post with this slug already exists" });
+      if (error.code === "P2003") return res.status(400).json({ message: "Category not found" });
+    }
+    console.error("Failed to update post:", error);
+    res.status(500).json({ message: "Could not update post" });
   }
 };

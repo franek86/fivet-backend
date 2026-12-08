@@ -1,3 +1,4 @@
+import { PostStatus } from "@prisma/client";
 import z from "zod";
 
 // multipart/form-data sending data as a string, we parsing to JSON
@@ -16,6 +17,24 @@ const stringArray = z.preprocess(
   },
   z.array(z.string().min(1)),
 );
+
+const csv = z
+  .string()
+  .transform((s) =>
+    s
+      .split(",")
+      .map((x) => x.trim())
+      .filter(Boolean),
+  )
+  .pipe(z.array(z.string().max(50)).max(10))
+  .optional();
+
+const httpUrl = z
+  .string()
+  .trim()
+  .max(500)
+  .url()
+  .refine((u) => /^https?:\/\//i.test(u), { message: "Only http(s) URLs are allowed" });
 
 export const slugSchema = z
   .string()
@@ -36,18 +55,16 @@ export const CreatePostSchema = z.object({
   slug: slugSchema,
   subTitle: z.string().trim().max(200).nullish().optional(),
   shortDescription: z.string().trim().max(300).optional(),
-  content: z.string().min(1),
+  content: z.string().min(1).max(200_000),
 
-  bannerImage: z.string().url().optional(),
   bannerImageAlt: z.string().trim().min(3).max(150).optional(),
-  bannerPublicId: z.string().optional(),
 
   status: PostStatusEnum.default("DRAFT"),
 
   tags: stringArray.pipe(z.array(z.string().max(30)).max(15)).default([]),
   categoryId: z.string().trim().min(1),
 
-  gallery: z.array(PostGallerySchema).default([]),
+  gallery: z.array(PostGallerySchema).max(10).default([]),
 
   publishedAt: z.coerce.date().optional(),
 
@@ -55,8 +72,8 @@ export const CreatePostSchema = z.object({
   metaDescription: z.string().trim().max(200).nullish().optional(),
   metaKeywords: stringArray.pipe(z.array(z.string().max(40)).max(15)).default([]),
 
-  ogImage: z.string().url().nullish().optional(),
-  canonicalUrl: z.string().url().nullish().optional(),
+  ogImage: httpUrl.nullish(),
+  canonicalUrl: httpUrl.nullish(),
 });
 
 export const UpdatePostSchema = CreatePostSchema.omit({ gallery: true })
@@ -82,11 +99,11 @@ export const UpdatePostSchema = CreatePostSchema.omit({ gallery: true })
   });
 
 export const BlogFilterSchema = z.object({
-  categories: z.string().optional(),
-  tags: z.string().optional(),
+  categories: csv,
+  tags: csv,
   dateFrom: z.coerce.date().optional(),
   dateTo: z.coerce.date().optional(),
-  status: PostStatusEnum.optional().default("DRAFT"),
+  status: z.nativeEnum(PostStatus).optional(),
   search: z.string().optional(),
   page: z.coerce.number().int().min(1).default(1),
   limit: z.coerce.number().int().min(1).max(100).default(12),
@@ -94,6 +111,25 @@ export const BlogFilterSchema = z.object({
   order: z.enum(["asc", "desc"]).default("desc"),
 });
 
+export const DashboardBlogFilterSchema = BlogFilterSchema.extend({
+  status: z.enum(["DRAFT", "PUBLISHED", "ARCHIVED"]).optional(),
+});
+
+export const PublicBlogFilterSchema = BlogFilterSchema;
+export const SlugParamsSchema = z.object({
+  slug: z
+    .string()
+    .trim()
+    .min(1)
+    .max(200)
+    .regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/),
+});
+export const idParamsSchema = z.object({
+  id: z.string().uuid(),
+});
+
 export type BlogFilters = z.infer<typeof BlogFilterSchema>;
+export type DashboardBlogFilters = z.infer<typeof DashboardBlogFilterSchema>;
+export type PublicFiltersInput = z.infer<typeof PublicBlogFilterSchema>;
 export type CreatePostInput = z.infer<typeof CreatePostSchema>;
 export type UpdatePostInput = z.infer<typeof UpdatePostSchema>;

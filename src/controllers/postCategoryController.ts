@@ -1,37 +1,40 @@
 import { Response, Request } from "express";
 import prisma from "../prismaClient";
 import { PostCategorySchema } from "../schemas/blogCategory.schema";
+import { Prisma } from "@prisma/client";
 
-export const createPostCategory = async (req: Request, res: Response): Promise<void> => {
+export const createPostCategory = async (req: Request, res: Response) => {
   const userId = req.user?.userId;
+  if (!userId) return res.status(401).json({ message: "Unauthorized" });
 
-  if (!userId) {
-    res.status(401).json({ message: "Unauthorized " });
-    return;
+  const parsed = PostCategorySchema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({
+      message: "Invalid category data",
+      errors: parsed.error.flatten().fieldErrors,
+    });
   }
-  try {
-    const validateData = PostCategorySchema.parse(req.body);
-    if (!validateData) {
-      res.status(400).json({ message: "Validation failed" });
-      return;
-    }
 
-    const newCategory = await prisma.postCategory.create({ data: validateData });
-    res.status(200).json({ message: "Blog category successfully created", newCategory });
+  try {
+    const category = await prisma.postCategory.create({ data: parsed.data });
+    res.status(200).json(category);
   } catch (error) {
-    console.error(error);
-    res.status(500).json({ message: "Internal server error" });
+    if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2002") {
+      return res.status(409).json({ message: "Category already exists" });
+    }
+    console.error("Failed to create category:", error);
+    res.status(500).json({ message: "Could not create category" });
   }
 };
 
-export const getBlogCategories = async (req: Request, res: Response) => {
+export const getBlogCategories = async (_req: Request, res: Response) => {
   try {
     const data = await prisma.postCategory.findMany({
       orderBy: { createdAt: "desc" },
     });
     res.status(200).json(data);
   } catch (error) {
-    console.error(error);
-    res.status(500).json({ message: "Internal server error" });
+    console.error("Failed to fetch categories:", error);
+    res.status(500).json({ message: "Could not load categories" });
   }
 };

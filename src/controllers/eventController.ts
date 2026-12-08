@@ -173,7 +173,7 @@ export const recentEvents = async (req: Request, res: Response) => {
     const events = await prisma.event.findMany({
       where,
       orderBy: [{ createdAt: "desc" }, { id: "asc" }],
-      take: 7,
+      take: 5,
     });
 
     res.status(200).json(events);
