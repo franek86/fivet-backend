@@ -2,8 +2,8 @@ import { z } from "zod";
 
 export const ChangePasswordSchema = z
   .object({
-    currentPassword: z.string().min(1),
-    newPassword: z.string().min(8),
+    currentPassword: z.string().min(1).max(72),
+    newPassword: z.string().min(8).max(72),
     confirmPassword: z.string().min(8),
   })
   .refine((d) => d.newPassword === d.confirmPassword, {

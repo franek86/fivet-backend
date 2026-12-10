@@ -1,15 +1,19 @@
 import cloudinary from "../config/cloudinary";
 import type { UploadApiResponse } from "cloudinary";
 
-//Uploads a single file to Cloudinary and removes local file
-export const uploadSingleFile = (buffer: Buffer, folder: string) =>
-  new Promise<{ url: string; publicId: string }>((resolve, reject) => {
-    const stream = cloudinary.uploader.upload_stream({ folder }, (error, result) => {
-      if (error) return reject(error);
-      if (!result) return reject(new Error("Upload failed"));
+export type UploadedImage = { url: string; publicId: string };
 
-      resolve({ url: result.secure_url, publicId: result.public_id });
-    });
+//Uploads a single file to Cloudinary and removes local file
+export const uploadSingleFile = (buffer: Buffer, folder: string, publicId?: string) =>
+  new Promise<UploadedImage>((resolve, reject) => {
+    const stream = cloudinary.uploader.upload_stream(
+      { folder, public_id: publicId, resource_type: "image", allowed_formats: ["jpg", "jpeg", "png", "webp"] },
+      (error, result) => {
+        if (error) return reject(error);
+        if (!result) return reject(new Error("Cloudinary upload returned no result"));
+        resolve({ url: result.secure_url, publicId: result.public_id });
+      },
+    );
 
     stream.end(buffer);
   });

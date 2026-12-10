@@ -35,4 +35,13 @@ export const ShipFilterSchema = z.object({
   limit: z.coerce.number().int().min(1).max(100).default(12),
 });
 
+// dashboard: isto + isPublished
+export const DashboardShipFilterSchema = ShipFilterSchema.extend({
+  isPublished: z
+    .enum(["true", "false"])
+    .transform((v) => v === "true")
+    .optional(),
+});
+
 export type ShipFilters = z.infer<typeof ShipFilterSchema>;
+export type DashboardShipFilters = z.infer<typeof DashboardShipFilterSchema>;

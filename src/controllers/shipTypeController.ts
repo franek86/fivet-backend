@@ -6,7 +6,7 @@ import { Request, Response } from "express";
 import { Prisma } from "@prisma/client";
 import prisma from "../prismaClient";
 
-import { buildPageMeta, parsePagination } from "../utils/pagination";
+import { buildPageMeta } from "../utils/pagination";
 import { ShipTypeFilterSchema } from "../schemas/shipType.schema";
 
 /* CREATE SHIP TYPE BY ADMIN 

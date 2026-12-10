@@ -1,23 +1,22 @@
 import prisma from "../prismaClient";
 import { Request, Response } from "express";
 import { CustomJwtPayload } from "../middleware/verifyToken";
-import { ListingStatus, NotificationType } from "@prisma/client";
+import { ListingStatus, NotificationType, Prisma } from "@prisma/client";
 
 import { getIO } from "../services/socket.service";
 import { uploadMultipleFiles, uploadSingleFile } from "../services/cloundinary.service";
 
-import { logger } from "../config/logger";
 import cloudinary from "../config/cloudinary";
 
-import { shipFilters } from "../utils/shipFilters";
+import { dashboardShipWhere, shipFilters } from "../utils/shipFilters";
 import { sendEmail } from "../utils/sendMail";
 import { buildPageMeta } from "../utils/pagination";
 import { formatDate } from "../helpers/date.helpers";
 
 import { sendAdminNotification, sendUserNotification } from "./notificationController";
 
-import { CreateShipSchema, EditShipSchema } from "../schemas/ship.schema";
-import { ShipFilterSchema } from "../schemas/shipFilter.schema";
+import { CreateShipSchema, EditShipSchema, idParamsSchema, PublishBodySchema, ReviewBodySchema } from "../schemas/ship.schema";
+import { DashboardShipFilterSchema, ShipFilterSchema } from "../schemas/shipFilter.schema";
 import { PaginationSchema } from "../schemas/pagination.schema";
 
 /* 
@@ -76,94 +75,76 @@ export const SUBSCRIPTION_LIMITS = {
 CREATE SHIP 
 Authenticate user can create ship
 */
-export const createShip = async (req: Request, res: Response): Promise<void> => {
-  /* const role = req.user?.role; */
+export const createShip = async (req: Request, res: Response) => {
   const userId = req.user?.userId;
-  if (!userId) {
-    res.status(401).json({ message: "Unauthorized" });
-    return;
+  if (!userId) return res.status(401).json({ message: "Unauthorized" });
+
+  const parsed = CreateShipSchema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({
+      message: "Invalid ship data",
+      errors: parsed.error.flatten().fieldErrors,
+    });
+  }
+  const data = parsed.data;
+
+  const files = req.files as { mainImage?: Express.Multer.File[]; images?: Express.Multer.File[] };
+  const mainImageFile = files?.mainImage?.[0];
+  if (!mainImageFile) return res.status(400).json({ message: "Main image is required" });
+
+  let imagesMeta: { alt?: string }[] = [];
+  try {
+    imagesMeta = JSON.parse(req.body.imagesMeta || "[]");
+  } catch {
+    imagesMeta = [];
   }
 
-  /* const check = await canUserCreateShip(userId);
-
-  if (!check.allowed) {
-    throw new Error(check.reason);
-  } */
+  const uploadedIds: string[] = [];
 
   try {
-    const existingSlug = await prisma.ship.findUnique({ where: { slug: req.body.slug } });
-    if (existingSlug) {
-      res.status(409).json({
+    const existing = await prisma.ship.findUnique({ where: { slug: req.body.slug }, select: { id: true } });
+    if (existing) {
+      return res.status(409).json({
         message: "A ship with this slug already exists",
       });
-      return;
     }
 
-    const files = req.files as {
-      mainImage?: Express.Multer.File[];
-      images?: Express.Multer.File[];
-    };
+    // Upload images
+    const main = await uploadSingleFile(mainImageFile.buffer, "ship/mainImage");
+    uploadedIds.push(main.publicId);
 
-    if (!files?.mainImage?.[0]) {
-      res.status(400).json({
-        error: "MAIN_IMAGE_REQUIRED",
-        message: "Main image is required",
-      });
-      return;
-    }
-
-    const mainImageFile = files.mainImage[0];
-    const mainImageAlt = req.body.mainImageAlt || "";
-
-    // Upload main image
-    const mainImagePromise = uploadSingleFile(mainImageFile.buffer, "ship/mainImage");
-
-    // Upload multiple images in parallel
-    const imagesFiles = files.images || [];
-    const multipleImagesPromise = imagesFiles.length ? uploadMultipleFiles(imagesFiles, "ship/images") : Promise.resolve([]);
-
-    // Parse images metadata safely
-    let imagesMeta: { alt?: string }[] = [];
-    try {
-      imagesMeta = JSON.parse(req.body.imagesMeta || "[]");
-    } catch {
-      imagesMeta = [];
-    }
-
-    // Wait for uploads in parallel
-    const [mainImageData, imagesData] = await Promise.all([mainImagePromise, multipleImagesPromise]);
-
-    const formattedImages = imagesData.map((img, index) => ({
-      url: img.url,
-      publicId: img.publicId,
-      alt: imagesMeta[index]?.alt || "",
-    }));
-
-    const validateData = CreateShipSchema.parse({
-      ...req.body,
-      mainImage: mainImageData?.url,
-      mainImagePublicId: mainImageData?.publicId,
-      mainImageAlt,
-      images: formattedImages,
+    const extraFiles = files.images ?? [];
+    const settled = await Promise.allSettled(extraFiles.map((f) => uploadSingleFile(f.buffer, "ship/images")));
+    const extra: { url: string; publicId: string; alt: string }[] = [];
+    settled.forEach((s, i) => {
+      if (s.status === "fulfilled") {
+        uploadedIds.push(s.value.publicId);
+        extra.push({
+          url: s.value.url,
+          publicId: s.value.publicId,
+          alt: (imagesMeta[i]?.alt ?? "").slice(0, 150),
+        });
+      }
     });
+    if (extra.length !== extraFiles.length) throw new Error("Image upload failed");
 
-    const newShip = await prisma.ship.create({
+    const ship = await prisma.ship.create({
       data: {
-        ...validateData,
+        ...data,
+        mainImage: main.url,
+        mainImagePublicId: main.publicId,
+        mainImageAlt: (req.body.mainImageAlt ?? "").toString().slice(0, 150),
+        images: { create: extra },
         listedById: userId,
         ownerId: userId,
-        mainImage: mainImageData?.url,
-        mainImagePublicId: mainImageData?.publicId,
-        images: {
-          create: formattedImages.map((img) => ({
-            alt: img.alt,
-            url: img.url,
-            publicId: img.publicId,
-          })),
-        },
         isPublished: false,
+        listingStatus: "PENDING",
       },
     });
+
+    uploadedIds.length = 0;
+
+    res.status(201).json(ship);
 
     /* Send email to admin */
     const admin = await prisma.user.findFirst({
@@ -175,11 +156,11 @@ export const createShip = async (req: Request, res: Response): Promise<void> => 
     });
 
     const fullName = req.user?.fullName;
-    const shipLink = `${process.env.FRONTEND_URL}/ships/${newShip?.id}`;
+    const shipLink = `${process.env.FRONTEND_URL}/vessels/${ship?.id}`;
     const emailData = {
-      shipTitle: newShip.shipName,
-      shipIMO: newShip.imo,
-      createdAt: formatDate(newShip.createdAt.toISOString()),
+      shipTitle: ship.shipName,
+      shipIMO: ship.imo,
+      createdAt: formatDate(ship.createdAt.toISOString()),
       fullName: fullName,
       reviewUrl: shipLink,
     };
@@ -188,19 +169,19 @@ export const createShip = async (req: Request, res: Response): Promise<void> => 
     /* Add notification */
     if (req.user!.role !== "ADMIN" && admin) {
       //send notification to admin
-      await sendAdminNotification(`New ship created: ${newShip.shipName}`, NotificationType.INFO);
+      await sendAdminNotification(`New ship created: ${ship.shipName}`, NotificationType.INFO);
 
       //Send email to admin
       await sendEmail(emailToSend, "New Ship Pending Approval", "ship-notification-email", emailData);
     }
-
-    res.status(201).json({
-      message: "Ship added successfully! Awaiting admin approval.",
-      data: newShip,
-    });
   } catch (error) {
-    console.log(error);
-    res.status(500).json({ message: "Internal server error" });
+    await Promise.allSettled(uploadedIds.map((id) => cloudinary.uploader.destroy(id)));
+
+    if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2002") {
+      return res.status(409).json({ message: "Ship with this slug or IMO already exists" });
+    }
+    console.error("Failed to create ship:", error);
+    res.status(500).json({ message: "Could not create ship" });
   }
 };
 
@@ -209,30 +190,31 @@ GET PUBLISHED SHIPS
 It is public route. Get all published ships with pagination, sort, filters
 
 */
-export const getAllPublishedShips = async (req: Request, res: Response): Promise<void> => {
+export const getAllPublishedShips = async (req: Request, res: Response) => {
+  const parsed = ShipFilterSchema.safeParse(req.query);
+  if (!parsed.success) {
+    return res.status(400).json({
+      message: "Invalid filters",
+      errors: parsed.error.flatten().fieldErrors,
+    });
+  }
+
+  const filters = parsed.data;
+
+  const where: Prisma.ShipWhereInput = {
+    ...shipFilters(filters),
+    isPublished: true,
+    listingStatus: "VERIFIED",
+  };
+
   try {
-    const result = ShipFilterSchema.safeParse(req.body);
-
-    if (!result.success) {
-      res.status(400).json({
-        message: "Invalid filters",
-        errors: result.error.flatten(),
-      });
-
-      return;
-    }
-
-    const filters = result.data;
-
-    const whereCondition = shipFilters({ isPublished: true, ...filters });
-    const skip = (filters.page - 1) * filters.limit;
-
     const [ships, totalShips] = await Promise.all([
       prisma.ship.findMany({
-        where: whereCondition,
-        skip,
+        where,
+        orderBy: [{ [filters.sortBy]: filters.order }, { id: "asc" }],
+        skip: (filters.page - 1) * filters.limit,
         take: filters.limit,
-        orderBy: { [filters.sortBy]: filters.order },
+
         select: {
           id: true,
           shipName: true,
@@ -256,12 +238,13 @@ export const getAllPublishedShips = async (req: Request, res: Response): Promise
 
           description: true,
           mainImage: true,
+          mainImageAlt: true,
           images: true,
           clicks: true,
           createdAt: true,
         },
       }),
-      prisma.ship.count({ where: whereCondition }),
+      prisma.ship.count({ where }),
     ]);
 
     const meta = buildPageMeta(totalShips, filters.page, filters.limit);
@@ -271,8 +254,8 @@ export const getAllPublishedShips = async (req: Request, res: Response): Promise
       data: ships,
     });
   } catch (error) {
-    console.log(error);
-    res.status(500).json({ message: "Internal server error" });
+    console.error("Failed to fetch published ships:", error);
+    res.status(500).json({ message: "Could not load ships" });
   }
 };
 
@@ -298,31 +281,53 @@ export const getShipsNumericFields = async (req: Request, res: Response) => {
 /* 
 PUBLISH SHIPS ADMIN ONLY
 */
-export const updatePublishedShip = async (req: Request<{ id: string }>, res: Response): Promise<void> => {
-  const { id } = req.params;
-  const { isPublished } = req.body;
-  if (!id) {
-    res.status(401).json({ message: "Id is required" });
-    return;
+export const updatePublishedShip = async (req: Request, res: Response) => {
+  const params = idParamsSchema.safeParse(req.params);
+  if (!params.success) return res.status(400).json({ message: "Invalid ship id" });
+
+  const body = PublishBodySchema.safeParse(req.body);
+  if (!body.success) {
+    return res.status(400).json({
+      message: "Invalid data",
+      errors: body.error.flatten().fieldErrors,
+    });
   }
 
+  const { id } = params.data;
+  const { isPublished } = body.data;
+
   try {
-    const updatedShip = await prisma.ship.update({ where: { id }, data: { isPublished } });
-    if (isPublished && updatedShip.listedById) {
-      await sendUserNotification(updatedShip.listedById, `Your "${updatedShip.shipName}" are published live!`, "INFO");
+    const result = await prisma.ship.updateMany({
+      where: { id, isPublished: !isPublished, ...(isPublished ? { listingStatus: "VERIFIED" } : {}) },
+      data: { isPublished },
+    });
+
+    if (result.count === 0) {
+      return res.status(409).json({ message: "Ship not found, not verified, or already in that state" });
+    }
+
+    res.status(200).json({ id, isPublished });
+
+    const ship = await prisma.ship.findUnique({
+      where: { id },
+      select: { id: true, shipName: true, listedById: true },
+    });
+    if (!ship?.listedById) return;
+
+    if (isPublished) {
+      await sendUserNotification(ship.listedById, `Your "${ship.shipName}" are published live!`, "INFO");
 
       // Notify the ship author in realtime
       const io = getIO();
       const payload = {
-        shipId: updatedShip.id,
-        shipName: updatedShip.shipName,
+        shipId: ship.id,
+        shipName: ship.shipName,
       };
-      io.to(`user:${updatedShip.listedById}`).emit("ship:published", payload);
+      io.to(`user:${ship.listedById}`).emit("ship:published", payload);
     }
-
-    res.status(200).json(updatedShip);
   } catch (error) {
-    res.status(500).json({ message: "Internal server error" });
+    console.error("Failed to update ship publish state:", error);
+    res.status(500).json({ message: "Could not update ship" });
   }
 };
 
@@ -330,70 +335,46 @@ export const updatePublishedShip = async (req: Request<{ id: string }>, res: Res
 GET ALL SHIPS 
 Get all ships from admin published or not published. Users can see only their own ships 
 */
-export const getDashboardShips = async (req: Request, res: Response): Promise<any> => {
+export const getDashboardShips = async (req: Request, res: Response) => {
+  const userId = req.user?.userId;
+  const role = req.user?.role;
+  if (!userId || !role) return res.status(401).json({ message: "Unauthorized" });
+
+  const parsed = DashboardShipFilterSchema.safeParse(req.query);
+  if (!parsed.success) {
+    return res.status(400).json({
+      message: "Invalid filters",
+      errors: parsed.error.flatten().fieldErrors,
+    });
+  }
+  const filters = parsed.data;
+
+  let scope: Prisma.ShipWhereInput = {};
+  if (role === "BROKER") scope = { listedById: userId };
+  else if (role === "OWNER") scope = { ownerId: userId };
+  else if (role !== "ADMIN") return res.status(403).json({ message: "Forbidden" });
+
+  const where: Prisma.ShipWhereInput = { AND: [dashboardShipWhere(filters), scope] };
+
   try {
-    const { userId, role } = req.user as CustomJwtPayload;
-
-    const result = ShipFilterSchema.safeParse(req.query);
-
-    if (!result.success) {
-      res.status(400).json({
-        message: "Invalid filters",
-        errors: result.error.flatten(),
-      });
-
-      return;
-    }
-
-    const filters = result.data;
-
-    const whereCondition = shipFilters(filters);
-    const skip = (filters.page - 1) * filters.limit;
-
-    if (role === "BROKER") {
-      whereCondition.listedById = userId;
-    }
-
-    if (role === "OWNER") {
-      whereCondition.ownerId = userId;
-    }
-
     const [ships, total] = await Promise.all([
       prisma.ship.findMany({
-        where: whereCondition,
-        orderBy: { [filters.sortBy]: filters.order },
-        skip,
+        where,
+        orderBy: [{ [filters.sortBy]: filters.order }, { id: "asc" }],
+        skip: (filters.page - 1) * filters.limit,
         take: filters.limit,
-
         include: {
-          shipType: {
-            select: {
-              name: true,
-            },
-          },
-          listedBy: {
-            select: {
-              fullName: true,
-            },
-          },
+          shipType: { select: { name: true } },
+          listedBy: { select: { fullName: true } },
         },
       }),
-
-      prisma.ship.count({
-        where: whereCondition,
-      }),
+      prisma.ship.count({ where }),
     ]);
 
-    const meta = buildPageMeta(total, filters.page, filters.limit);
-
-    return res.status(200).json({
-      message: "Ships fetched successfully.",
-      meta,
-      ships,
-    });
+    res.status(200).json({ ships, meta: buildPageMeta(total, filters.page, filters.limit) });
   } catch (error) {
-    console.log(error);
-    return res.status(500).json({ message: "Error fetching dashboard data." });
+    console.error("Failed to fetch dashboard ships:", error);
+    res.status(500).json({ message: "Could not load ships" });
   }
 };
 
@@ -474,138 +455,99 @@ export const getPublishedShip = async (req: Request<{ slug: string }>, res: Resp
 UPDATE SHIPS BY ID 
 Admin can update all ship, but users can only update their own ships
 */
-export const updateShip = async (req: Request<{ id: string }>, res: Response): Promise<any> => {
-  const { id } = req.params;
+export const updateShip = async (req: Request, res: Response) => {
+  const userId = req.user?.userId;
+  if (!userId) return res.status(401).json({ message: "Unauthorized" });
+
+  const params = idParamsSchema.safeParse(req.params);
+  if (!params.success) return res.status(400).json({ message: "Invalid ship id" });
+  const id = params.data.id;
+
+  let meta;
+  try {
+    meta = {
+      deleteImageIds: JSON.parse(req.body.deleteImageIds || "[]"),
+      imagesMeta: JSON.parse(req.body.imagesMeta || "[]"),
+      existingImagesMeta: JSON.parse(req.body.existingImagesMeta || "[]"),
+    };
+  } catch {
+    return res.status(400).json({ message: "Invalid JSON field" });
+  }
+
+  const parsed = EditShipSchema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({
+      message: "Invalid ship data",
+      errors: parsed.error.flatten().fieldErrors,
+    });
+  }
+
+  const isAdmin = req.user?.role === "ADMIN";
+  const uploadedIds: string[] = [];
 
   try {
-    const existingShip = await prisma.ship.findUnique({ where: { id }, include: { images: true } });
+    const ship = await prisma.ship.findFirst({
+      where: { id, ...(isAdmin ? {} : { OR: [{ ownerId: userId }, { listedById: userId }] }) },
+      include: { images: true },
+    });
+    if (!ship) return res.status(404).json({ message: "Ship not found" });
 
-    if (!existingShip) {
-      res.status(404).json({ message: "Ship not found" });
-      return;
+    const files = req.files as { mainImage?: Express.Multer.File[]; images?: Express.Multer.File[] } | undefined;
+
+    // 1. upload new images
+    let newMain: { url: string; publicId: string } | null = null;
+    if (files?.mainImage?.[0]) {
+      newMain = await uploadSingleFile(files.mainImage[0].buffer, "ship/mainImage");
+      uploadedIds.push(newMain.publicId);
     }
-    const body = {
-      ...req.body,
-      isPublished: req.body.isPublished === "true",
-    };
-    // Validate body
-    const parsed = EditShipSchema.parse(body);
+    const uploaded = files?.images?.length ? await uploadMultipleFiles(files.images, "ship/images") : [];
+    uploaded.forEach((u) => uploadedIds.push(u.publicId));
 
-    const files = req.files as
-      | {
-          mainImage?: Express.Multer.File[];
-          images?: Express.Multer.File[];
-        }
-      | undefined;
+    const toDelete = ship.images.filter((i) => meta.deleteImageIds.includes(i.id));
 
-    let mainImageUrl = existingShip.mainImage;
-    let mainImageId = existingShip.mainImagePublicId;
-
-    /* ---------------- MAIN IMAGE UPDATE ---------------- */
-    if (files?.["mainImage"]?.[0]?.buffer) {
-      //Delete old image from cloudinary
-      if (mainImageId) {
-        await cloudinary.uploader.destroy(mainImageId);
+    // 2. change in database
+    const updated = await prisma.$transaction(async (tx) => {
+      if (toDelete.length) {
+        await tx.shipImages.deleteMany({ where: { id: { in: toDelete.map((i) => i.id) }, shipId: id } });
       }
-
-      //upload new main image
-      const uploadMainImage = await uploadSingleFile(files["mainImage"][0].buffer, "ship/mainImage");
-
-      mainImageUrl = uploadMainImage?.url;
-      mainImageId = uploadMainImage?.publicId;
-    }
-
-    /* ---------------- DELETE IMAGES ---------------- */
-    //let deleteImageIds: string[] = [];
-    let deleteImageIds: string[] = [];
-
-    try {
-      deleteImageIds = JSON.parse(req.body.deleteImageIds || "[]");
-    } catch {
-      deleteImageIds = [];
-    }
-
-    if (deleteImageIds.length) {
-      const imagesToDelete = existingShip.images.filter((img) => deleteImageIds.includes(img.id));
-
-      for (const img of imagesToDelete) {
-        if (img.publicId) {
-          await cloudinary.uploader.destroy(img.publicId);
-        }
+      for (const m of meta.existingImagesMeta) {
+        await tx.shipImages.updateMany({ where: { id: m.id, shipId: id }, data: { alt: m.alt ?? "" } });
       }
-
-      await prisma.shipImages.deleteMany({
-        where: {
-          id: { in: deleteImageIds },
-          shipId: id,
+      return tx.ship.update({
+        where: { id },
+        data: {
+          ...parsed.data,
+          ...(newMain && { mainImage: newMain.url, mainImagePublicId: newMain.publicId }),
+          images: {
+            create: uploaded.map((u, i) => ({
+              url: u.url,
+              publicId: u.publicId,
+              alt: String(meta.imagesMeta[i]?.alt ?? "").slice(0, 150),
+            })),
+          },
         },
       });
-    }
-
-    // 2. remove them from arrays
-
-    /* Multiple image update */
-    let newImages: any[] = [];
-    if (files?.images?.length) {
-      //const newImages = await uploadMultipleFiles(files["images"], "ship/images");
-      const newUploads = await uploadMultipleFiles(files.images, "ship/images");
-
-      let imagesMeta: { alt?: string }[] = [];
-
-      try {
-        imagesMeta = JSON.parse(req.body.imagesMeta || "[]");
-      } catch {
-        imagesMeta = [];
-      }
-
-      newImages = newUploads.map((img, index) => ({
-        alt: imagesMeta[index]?.alt || "",
-        url: img.url,
-        publicId: img.publicId,
-      }));
-    }
-
-    let existingImagesMeta: { id: string; alt?: string }[] = [];
-
-    try {
-      existingImagesMeta = JSON.parse(req.body.existingImagesMeta || "[]");
-    } catch {
-      existingImagesMeta = [];
-    }
-
-    await Promise.all(
-      existingImagesMeta.map((img) =>
-        prisma.shipImages.updateMany({
-          where: { id: img.id, shipId: id },
-          data: { alt: img.alt ?? "" },
-        }),
-      ),
-    );
-
-    const updatedShip = await prisma.ship.update({
-      where: { id },
-      data: {
-        ...parsed,
-        mainImage: mainImageUrl,
-        mainImagePublicId: mainImageId,
-        mainImageAlt: req.body.mainImageAlt ?? existingShip.mainImageAlt,
-        images: {
-          create: newImages.map((img) => ({
-            alt: img.alt,
-            url: img.url,
-            publicId: img.publicId,
-          })),
-        },
-      },
     });
+    uploadedIds.length = 0;
+
+    // 3. old images
+    const oldIds = [...(newMain && ship.mainImagePublicId ? [ship.mainImagePublicId] : []), ...toDelete.map((i) => i.publicId)].filter(
+      (p): p is string => Boolean(p),
+    );
+    Promise.allSettled(oldIds.map((p) => cloudinary.uploader.destroy(p)));
 
     return res.status(200).json({
       message: "Ship updated successfully",
-      data: updatedShip,
+      data: updated,
     });
   } catch (error) {
-    console.log(error);
-    return res.status(500).json({ message: "Internal server error" });
+    await Promise.allSettled(uploadedIds.map((p) => cloudinary.uploader.destroy(p)));
+    if (error instanceof Prisma.PrismaClientKnownRequestError) {
+      if (error.code === "P2002") return res.status(409).json({ message: "Slug or IMO already exists" });
+      if (error.code === "P2003") return res.status(400).json({ message: "Ship type not found" });
+    }
+    console.error("Failed to update ship:", error);
+    res.status(500).json({ message: "Could not update ship" });
   }
 };
 
@@ -613,38 +555,42 @@ export const updateShip = async (req: Request<{ id: string }>, res: Response): P
 DELETE SHIP BY ID 
 Admin can delete all ship, but users can only delete their own ships
 */
-export const deleteShip = async (req: Request<{ id: string }>, res: Response): Promise<void> => {
-  const { id } = req.params;
+export const deleteShip = async (req: Request, res: Response) => {
+  const userId = req.user?.userId;
+  if (!userId) return res.status(401).json({ message: "Unauthorized" });
+
+  const params = idParamsSchema.safeParse(req.params);
+  if (!params.success) return res.status(400).json({ message: "Invalid ship id" });
+  const id = params.data.id;
+
+  const isAdmin = req.user?.role === "ADMIN";
 
   try {
-    const ship = await prisma.ship.findUnique({
-      where: { id },
-      include: {
-        images: true,
-      },
+    const ship = await prisma.ship.findFirst({
+      where: { id, ...(isAdmin ? {} : { OR: [{ ownerId: userId }, { listedById: userId }] }) },
+      select: { mainImagePublicId: true, images: { select: { publicId: true } } },
     });
+    if (!ship) return res.status(404).json({ message: "Ship not found" });
 
-    if (!ship) {
-      res.status(404).json({ message: "Ship not found" });
-    }
+    const publicIds = [ship.mainImagePublicId, ...ship.images.map((i) => i.publicId)].filter((p): p is string => Boolean(p));
 
-    const galleryPublicIds = ship?.images?.map((img: any) => img.publicId) || [];
-    const bannerPublicId = ship?.mainImagePublicId;
+    // 1. delete in database
+    await prisma.ship.delete({ where: { id } });
 
-    const allPublicIds = [...galleryPublicIds, bannerPublicId].filter(Boolean);
+    // 2. delete in cloudinary
+    Promise.allSettled(publicIds.map((p) => cloudinary.uploader.destroy(p))).then((results) =>
+      results.forEach((r, i) => {
+        if (r.status === "rejected") console.error(`Failed to delete asset ${publicIds[i]}`, r.reason);
+      }),
+    );
 
-    // 2. Delete from Cloudinary (parallel)
-    await Promise.all(allPublicIds.map((publicId) => cloudinary.uploader.destroy(publicId)));
-
-    await prisma.ship.delete({
-      where: { id },
-    });
-
-    res.status(200).json({
-      message: "Ship deleted successfully",
-    });
+    res.status(204).send();
   } catch (error) {
-    res.status(500).json({ message: "Internal server error" });
+    if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2003") {
+      return res.status(409).json({ message: "Ship has related records and cannot be deleted" });
+    }
+    console.error("Failed to delete ship:", error);
+    res.status(500).json({ message: "Could not delete ship" });
   }
 };
 
@@ -652,44 +598,46 @@ export const deleteShip = async (req: Request<{ id: string }>, res: Response): P
 COUNT PENDING SHIPS AWAITING APPROVEAL
 Admin only
 */
+const PENDING = { listingStatus: "PENDING" } as const;
+
 export const pendingCountShips = async (req: Request, res: Response) => {
+  const parsed = PaginationSchema.safeParse(req.query);
+  if (!parsed.success) {
+    return res.status(400).json({
+      message: "Invalid filters",
+      errors: parsed.error.flatten().fieldErrors,
+    });
+  }
+
+  const { page, limit } = parsed.data;
+  const where: Prisma.ShipWhereInput = PENDING;
+
   try {
-    const result = PaginationSchema.safeParse(req.query);
-    if (!result.success) {
-      res.status(400).json({
-        message: "Invalid filters",
-        errors: result.error.flatten(),
-      });
-
-      return;
-    }
-
-    const params = result.data;
-
-    const skip = (params.page - 1) * params.limit;
-
-    const [data, count] = await Promise.all([
+    const [ships, total] = await Promise.all([
       prisma.ship.findMany({
-        skip,
-        take: params.limit,
-        where: {
-          listingStatus: "PENDING",
+        where,
+        orderBy: [{ createdAt: "asc" }, { id: "asc" }],
+        skip: (page - 1) * limit,
+        take: limit,
+        select: {
+          id: true,
+          shipName: true,
+          slug: true,
+          imo: true,
+          price: true,
+          currency: true,
+          mainImage: true,
+          createdAt: true,
+          listedBy: { select: { id: true, fullName: true } },
         },
       }),
-
-      prisma.ship.count({
-        where: {
-          listingStatus: "PENDING",
-        },
-      }),
+      prisma.ship.count({ where }),
     ]);
 
-    const meta = buildPageMeta(count, params.page, params.limit);
-
-    res.status(200).json({ meta, data });
+    res.status(200).json({ ships, meta: buildPageMeta(total, page, limit) });
   } catch (error) {
-    console.log(error);
-    res.status(500).json({ message: "Internal server error" });
+    console.error("Failed to fetch pending ships:", error);
+    res.status(500).json({ message: "Could not load pending ships" });
   }
 };
 
@@ -697,81 +645,43 @@ export const pendingCountShips = async (req: Request, res: Response) => {
 REVIEW NEW SHIP BY ADMIN. CAN BE REJECT OR VERIFED
 Admin only
 */
-export const reviewApprovalShip = async (req: Request<{ shipId: string }>, res: Response): Promise<void> => {
-  const { shipId } = req.params;
-  const { status, rejectionReason } = req.body;
-  const user = req.user;
+export const reviewApprovalShip = async (req: Request, res: Response) => {
+  const adminId = req.user?.userId;
+  if (!adminId) return res.status(401).json({ message: "Unauthorized" });
 
-  if (!shipId) {
-    res.status(400).json({
-      message: "Ship id is required",
+  const params = idParamsSchema.safeParse({ id: req.params.shipId });
+  if (!params.success) return res.status(400).json({ message: "Invalid ship id" });
+
+  const body = ReviewBodySchema.safeParse(req.body);
+  if (!body.success) {
+    return res.status(400).json({
+      message: "Invalid review data",
+      errors: body.error.flatten().fieldErrors,
     });
-    return;
   }
 
-  if (!user) {
-    res.status(401).json({
-      message: "Unauthenticated",
-    });
-    return;
-  }
-
-  if (user.role !== "ADMIN") {
-    res.status(403).json({
-      message: "You are not authorized to review vessels",
-    });
-    return;
-  }
-
-  if (status !== ListingStatus.VERIFIED && status !== ListingStatus.REJECTED) {
-    res.status(400).json({ message: "Invalid listing status" });
-    return;
-  }
-
-  if (status === ListingStatus.REJECTED && (!rejectionReason || !rejectionReason.trim())) {
-    res.status(400).json({ message: "Rejection reason is required" });
-    return;
-  }
+  const shipId = params.data.id;
+  const review = body.data;
+  const approved = review.status === "VERIFIED";
 
   try {
-    const ship = await prisma.ship.findUnique({
-      where: {
-        id: shipId,
-      },
-    });
-
-    if (!ship) {
-      res.status(404).json({ message: "Vessel not found" });
-      return;
-    }
-
-    if (ship.listingStatus !== ListingStatus.PENDING) {
-      res.status(400).json({ message: "This vessel has already been reviewed" });
-      return;
-    }
-
-    const updatedShip = await prisma.ship.update({
-      where: {
-        id: shipId,
-      },
+    const result = await prisma.ship.updateMany({
+      where: { id: shipId, listingStatus: ListingStatus.PENDING },
       data: {
-        listingStatus: status,
-        //isPublished: status === ListingStatus.VERIFIED,
-        verifiedAt: status === ListingStatus.VERIFIED ? new Date() : null,
-        verifiedBy: status === ListingStatus.VERIFIED ? user.id : null,
-        rejectionReason: status === ListingStatus.REJECTED ? rejectionReason.trim() : null,
+        listingStatus: review.status,
+        verifiedAt: approved ? new Date() : null,
+        verifiedBy: approved ? adminId : null,
+        rejectionReason: approved ? null : review.rejectionReason,
       },
     });
 
-    res.status(200).json({
-      message: status === ListingStatus.VERIFIED ? "Vessel approved and published" : "Vessel rejected",
-      data: updatedShip,
-    });
+    if (result.count === 0) {
+      return res.status(409).json({ message: "Vessel not found or already reviewed" });
+    }
+
+    res.status(200).json({ id: shipId, listingStatus: review.status });
   } catch (error) {
-    logger.error(error);
-    res.status(500).json({
-      message: "Internal server error",
-    });
+    res.status(500).json({ message: "Could not review vessel" });
   }
 };
 
