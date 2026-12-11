@@ -1,13 +1,16 @@
 import { Request, Response, NextFunction } from "express";
-import { Role } from "@prisma/client";
+import { Prisma, Role, VerificationStatus } from "@prisma/client";
 import prisma from "../prismaClient";
 
 import { buildPageMeta } from "../utils/pagination";
-import { NotFoundError, ValidationError } from "../helpers/error.helpers";
+import { ValidationError } from "../helpers/error.helpers";
 import { logger } from "../config/logger";
 import { UpdateVerifyUserSchema } from "../schemas/updateVerifyUser.schema";
 import { onlineUsers } from "../services/socket.service";
-import { UserFilterSchema, UserFilterType } from "../schemas/user.schema";
+import { BrokersQuerySchema, idParamsSchema, OwnersQuerySchema, UserFilterSchema, UserFilterType } from "../schemas/user.schema";
+import { sendUserNotification } from "./notificationController";
+import { emitToRoom } from "../socket/emit";
+import { rooms } from "../socket/rooms";
 
 /* GET ALL USERS, ADMIN ONLY */
 export const getAllUsers = async (req: Request, res: Response) => {
@@ -23,66 +26,33 @@ export const getAllUsers = async (req: Request, res: Response) => {
     }
 
     const filters = result.data;
-
-    const whereCondition: any = {};
     const skip = (filters.page - 1) * filters.limit;
 
-    if (filters.search && typeof filters.search === "string" && filters.search.trim().length > 0) {
-      const search = filters.search.trim();
-
-      whereCondition.OR = [
-        {
-          fullName: {
-            contains: search,
-            mode: "insensitive",
-          },
-        },
-        {
-          email: {
-            contains: search,
-            mode: "insensitive",
-          },
-        },
-      ];
-    }
-
-    //User subscription plan filter
-    if (filters.plan?.length) {
-      whereCondition.subscription = {
-        some: {
-          plan: { in: filters.plan },
-        },
-      };
-    }
-
-    //User online/offline filter
-    if (filters.isActive !== undefined) {
-      whereCondition.isActive = filters.isActive;
-    }
-
-    //Role filter
-    if (filters.role?.length) {
-      whereCondition.role = {
-        in: filters.role,
-      };
-    }
-
-    //Filter range date from - to
-    if (filters.createdFrom || filters.createdTo) {
-      whereCondition.createdAt = {
-        ...(filters.createdFrom && {
-          gte: new Date(filters.createdFrom),
-        }),
-
-        ...(filters.createdTo && {
-          lte: new Date(filters.createdTo),
-        }),
-      };
-    }
+    const where: Prisma.UserWhereInput = {
+      ...(filters.search
+        ? {
+            OR: [
+              { fullName: { contains: filters.search, mode: "insensitive" } },
+              { email: { contains: filters.search, mode: "insensitive" } },
+            ],
+          }
+        : {}),
+      ...(filters.plan?.length ? { subscription: { some: { plan: { in: filters.plan } } } } : {}),
+      ...(filters.isActive !== undefined ? { isActive: filters.isActive } : {}),
+      ...(filters.role?.length ? { role: { in: filters.role } } : {}),
+      ...(filters.createdFrom || filters.createdTo
+        ? {
+            createdAt: {
+              ...(filters.createdFrom ? { gte: filters.createdFrom } : {}),
+              ...(filters.createdTo ? { lte: filters.createdTo } : {}),
+            },
+          }
+        : {}),
+    };
 
     const [users, totalUsers] = await Promise.all([
       prisma.user.findMany({
-        where: whereCondition,
+        where,
         skip,
         take: filters.limit,
         orderBy: { [filters.sortBy]: filters.order },
@@ -103,7 +73,7 @@ export const getAllUsers = async (req: Request, res: Response) => {
           ownerProfile: true,
         },
       }),
-      prisma.user.count({ where: whereCondition }),
+      prisma.user.count({ where }),
     ]);
 
     const meta = buildPageMeta(totalUsers, filters.page, filters.limit);
@@ -124,45 +94,38 @@ export const getAllUsers = async (req: Request, res: Response) => {
 };
 
 /* GET OWNERS */
-export const getAllOwners = async (req: Request, res: Response): Promise<void> => {
+export const getAllOwners = async (req: Request, res: Response) => {
   const brokerId = req.user?.id;
+  if (!brokerId) return res.status(401).json({ message: "Unauthorized" });
 
-  const result = UserFilterSchema.safeParse(req.query);
+  const parsed = OwnersQuerySchema.safeParse(req.query);
 
-  if (!result.success) {
-    res.status(400).json({
+  if (!parsed.success) {
+    return res.status(400).json({
       message: "Invalid filters",
-      errors: result.error.flatten(),
+      errors: parsed.error.flatten().fieldErrors,
     });
-
-    return;
   }
 
-  const filters = result.data as UserFilterType;
+  const { search, sortBy, order, page, limit } = parsed.data;
 
-  const whereCondition: any = {
+  const where: Prisma.UserWhereInput = {
     role: "OWNER",
-
-    ownerProfile: {
-      verificationStatus: "VERIFIED",
-    },
+    ownerProfile: { verificationStatus: "VERIFIED" },
+    ...(search
+      ? {
+          OR: [{ fullName: { contains: search, mode: "insensitive" } }, { company: { name: { contains: search, mode: "insensitive" } } }],
+        }
+      : {}),
   };
-  const skip = (filters.page - 1) * filters.limit;
-
-  if (filters.search && typeof filters.search === "string" && filters.search.trim().length > 0) {
-    whereCondition.fullName = {
-      contains: filters.search.trim(),
-      mode: "insensitive",
-    };
-  }
 
   try {
     const [owners, totalOwners] = await Promise.all([
       prisma.user.findMany({
-        where: whereCondition,
-        skip,
-        take: filters.limit,
-        orderBy: { [filters.sortBy]: filters.order },
+        where,
+        skip: (page - 1) * limit,
+        take: limit,
+        orderBy: { [sortBy]: order },
         select: {
           id: true,
           fullName: true,
@@ -197,15 +160,15 @@ export const getAllOwners = async (req: Request, res: Response): Promise<void> =
         },
       }),
 
-      prisma.user.count({ where: whereCondition }),
+      prisma.user.count({ where }),
     ]);
 
-    const meta = buildPageMeta(totalOwners, filters.page, filters.limit);
+    const meta = buildPageMeta(totalOwners, page, limit);
 
     res.status(200).json({ meta, owners });
   } catch (error) {
-    console.error(error);
-    res.status(500).json({ message: "Internal server error" });
+    console.error("Failed to fetch owners:", error);
+    res.status(500).json({ message: "Could not load owners" });
   }
 };
 
@@ -234,23 +197,22 @@ export const getLastFiveProfile = async (req: Request, res: Response) => {
   }
 };
 
-export const updateVerifyUserByAdmin = async (req: Request, res: Response, next: NextFunction) => {
+export const updateVerifyUserByAdmin = async (req: Request, res: Response) => {
   try {
-    /*  const adminId = req.user?.id;
-    if (!adminId) {
-      logger.warn("User id missing");
-      throw new ValidationError("Unauthorize");
-    } */
+    const adminId = req.user?.id;
+    if (!adminId) return res.status(401).json({ message: "Unauthorized" });
 
-    const parseData = UpdateVerifyUserSchema.safeParse(req.body);
-    if (!parseData.success) {
-      logger.warn("Verify user by admin validation failed");
-      return next(parseData.error.flatten().fieldErrors);
+    const parsed = UpdateVerifyUserSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({
+        message: "Invalid data",
+        errors: parsed.error.flatten().fieldErrors,
+      });
     }
 
-    const { userId, verificationStatus } = parseData.data;
+    const { userId, verificationStatus } = parsed.data;
 
-    const targetUser = await prisma.user.findUnique({
+    const target = await prisma.user.findUnique({
       where: { id: userId },
       select: {
         id: true,
@@ -260,131 +222,104 @@ export const updateVerifyUserByAdmin = async (req: Request, res: Response, next:
       },
     });
 
-    if (!targetUser) {
-      throw new NotFoundError("User not found");
+    if (!target) return res.status(404).json({ message: "User not found" });
+
+    if (target.role !== Role.BROKER && target.role !== Role.OWNER) {
+      return res.status(400).json({ message: "Only Broker or Owner accounts can be verified" });
     }
 
-    if (targetUser.role !== Role.BROKER && targetUser.role !== Role.OWNER) {
-      throw new ValidationError("Only Broker or Owner accounts can be verified.");
+    const data = {
+      verificationStatus,
+      verifiedAt: verificationStatus === "VERIFIED" ? new Date() : null,
+    };
+
+    const result =
+      target.role === Role.BROKER
+        ? await prisma.brokerProfile.updateMany({ where: { userId, verificationStatus: "PENDING" }, data })
+        : await prisma.ownerProfile.updateMany({ where: { userId, verificationStatus: "PENDING" }, data });
+
+    if (result.count === 0) {
+      return res.status(409).json({ message: "Profile not found or already reviewed" });
     }
 
-    const verifyAt = verificationStatus === "VERIFIED" ? new Date() : null;
-
-    let updatedProfile;
-
-    if (targetUser.role === Role.BROKER) {
-      updatedProfile = await prisma.brokerProfile.update({
-        where: { userId: targetUser.id },
-        data: {
-          verificationStatus,
-          verifiedAt: verifyAt,
-
-          // rejectionReason, // uncomment once the field exists on BrokerProfile
-        },
-      });
-    } else {
-      updatedProfile = await prisma.ownerProfile.update({
-        where: { userId: targetUser.id },
-        data: {
-          verificationStatus,
-          verifiedAt: verifyAt,
-        },
-      });
-    }
+    res.status(200).json({ userId, verificationStatus });
 
     // Notify the user of the outcome — adjust to however Notification is modeled
-    await prisma.notification.create({
-      data: {
-        userId: targetUser.id,
-        type: "INFO",
-        message: verificationStatusDefaultBody(verificationStatus),
-        audience: "USER",
-      },
-    });
-
-    logger.info(`Admin set ${targetUser.role} ${targetUser.id} verification to ${verificationStatus}`);
-
-    res.status(200).json({
-      success: true,
-      message: "Verification status updated.",
-      profile: updatedProfile,
-    });
+    sendUserNotification(userId, verificationStatusDefaultBody(verificationStatus), "INFO")
+      .then(() => emitToRoom(rooms.user(userId), "account:verified", { verificationStatus }))
+      .catch((err) => logger.error({ err }, "Verification notify failed"));
   } catch (error) {
-    logger.error(error);
-    res.status(500).json({ message: "Internal server error" });
+    console.log(error);
+    res.status(500).json({ message: "Could not update verification status" });
   }
 };
 
-export const getSingleUserProfile = async (req: Request<{ id: string }>, res: Response): Promise<void> => {
+export const getSingleUserProfile = async (req: Request, res: Response) => {
+  const params = idParamsSchema.safeParse(req.params);
+  if (!params.success) return res.status(400).json({ message: "Invalid user id" });
   try {
-    const { id } = req.params;
-
-    if (!id) {
-      logger.warn("User id missing");
-      throw new ValidationError("Unauthorize");
-    }
-
-    const data = await prisma.user.findUnique({
-      where: { id },
-      include: {
-        brokerProfile: true,
-        ownerProfile: true,
-        company: true,
-      },
-      omit: {
-        password: true,
+    const user = await prisma.user.findUnique({
+      where: { id: params.data.id },
+      select: {
+        id: true,
+        fullName: true,
+        email: true,
+        role: true,
+        avatar: true,
+        city: true,
+        country: true,
+        address: true,
+        zipCode: true,
+        isActive: true,
+        lastLogin: true,
+        createdAt: true,
+        company: {
+          select: { id: true, name: true, legalName: true, vat: true, logo: true, city: true, country: true },
+        },
+        brokerProfile: { select: { verificationStatus: true, verifiedAt: true } },
+        ownerProfile: { select: { verificationStatus: true, verifiedAt: true } },
       },
     });
+    if (!user) return res.status(404).json({ message: "User not found" });
 
-    res.status(200).json(data);
+    res.status(200).json(user);
   } catch (error) {
-    console.error(error);
-    res.status(500).json({ message: "Internal server error" });
+    console.error("Failed to fetch user profile:", error);
+    res.status(500).json({ message: "Could not load user" });
   }
 };
 
 /* GET VERIFIED BROKER LIST OF OWNER */
-export const getVerifiedBrokerList = async (req: Request, res: Response): Promise<void> => {
+export const getVerifiedBrokerList = async (req: Request, res: Response) => {
+  const ownerId = req.user?.userId;
+  if (!ownerId) return res.status(401).json({ message: "Unauthorized" });
+
+  const parsed = BrokersQuerySchema.safeParse(req.query);
+  if (!parsed.success) {
+    return res.status(400).json({
+      message: "Invalid filters",
+      errors: parsed.error.flatten().fieldErrors,
+    });
+  }
+  const { search, sortBy, order, page, limit } = parsed.data;
+
+  const where: Prisma.UserWhereInput = {
+    role: "BROKER",
+    brokerProfile: { verificationStatus: "VERIFIED" },
+    ...(search
+      ? {
+          OR: [{ fullName: { contains: search, mode: "insensitive" } }, { company: { name: { contains: search, mode: "insensitive" } } }],
+        }
+      : {}),
+  };
+
   try {
-    const result = UserFilterSchema.safeParse(req.query);
-
-    if (!result.success) {
-      res.status(400).json({
-        message: "Invalid filters",
-        errors: result.error.flatten(),
-      });
-
-      return;
-    }
-
-    const filters = result.data as UserFilterType;
-
-    const whereCondition: any = {};
-    const skip = (filters.page - 1) * filters.limit;
-
-    if (filters.search && typeof filters.search === "string" && filters.search.trim().length > 0) {
-      whereCondition.OR = [
-        {
-          fullName: {
-            contains: filters.search.trim(),
-            mode: "insensitive",
-          },
-        },
-      ];
-    }
-
     const [brokers, totalBrokers] = await Promise.all([
       prisma.user.findMany({
-        where: {
-          role: "BROKER",
-
-          brokerProfile: {
-            verificationStatus: "VERIFIED",
-          },
-        },
-        skip,
-        orderBy: { [filters.sortBy]: filters.order },
-        take: filters.limit,
+        where,
+        skip: (page - 1) * limit,
+        orderBy: [{ [sortBy]: order }, { id: "asc" }],
+        take: limit,
         select: {
           id: true,
           fullName: true,
@@ -404,9 +339,9 @@ export const getVerifiedBrokerList = async (req: Request, res: Response): Promis
             },
           },
           brokerRequestsSent: {
-            where: {
-              ownerId: req.user?.userId,
-            },
+            where: { ownerId },
+            orderBy: { createdAt: "desc" },
+            take: 1,
             select: {
               id: true,
               status: true,
@@ -416,10 +351,10 @@ export const getVerifiedBrokerList = async (req: Request, res: Response): Promis
         },
       }),
 
-      prisma.user.count(),
+      prisma.user.count({ where }),
     ]);
 
-    const meta = buildPageMeta(totalBrokers, filters.page, filters.limit);
+    const meta = buildPageMeta(totalBrokers, page, limit);
 
     res.status(200).json({ meta, brokers });
   } catch (error) {
@@ -428,15 +363,11 @@ export const getVerifiedBrokerList = async (req: Request, res: Response): Promis
   }
 };
 
-function verificationStatusDefaultBody(status: string): string {
-  switch (status) {
-    case "VERIFIED":
-      return "Your account has been verified. You now have full access.";
-    case "REJECTED":
-      return "Your verification was rejected. Please review and resubmit.";
-    case "SUSPENDED":
-      return "Please provide additional documents to continue verification.";
-    default:
-      return "Your verification status has changed.";
-  }
-}
+const verificationMessages: Record<VerificationStatus, string> = {
+  PENDING: "Your verification status has changed.",
+  VERIFIED: "Your account has been verified. You now have full access.",
+  REJECTED: "Your verification was rejected. Please review and resubmit.",
+  SUSPENDED: "Please provide additional documents to continue verification.",
+};
+
+export const verificationStatusDefaultBody = (status: VerificationStatus): string => verificationMessages[status];

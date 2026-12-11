@@ -1,4 +1,4 @@
-import type { Notification, Message } from "@prisma/client";
+import type { Notification, Message, VerificationStatus } from "@prisma/client";
 
 export type ServerEvents = {
   "notification:new": { notification: Notification; unreadCount: number };
@@ -16,4 +16,5 @@ export type ServerEvents = {
   };
   "conversation:read": { conversationId: string; readerId: string };
   "conversation:new": { id: string };
+  "account:verified": { verificationStatus: VerificationStatus };
 };

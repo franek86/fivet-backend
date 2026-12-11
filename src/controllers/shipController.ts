@@ -260,25 +260,6 @@ export const getAllPublishedShips = async (req: Request, res: Response) => {
 };
 
 /* 
-  GET SHIPS STATISTIC FOR NUMBERIC FIELDS. THAT WILL USE ON FRONTEND TO TAKE MINMAX NUMERIC FIELDS
-*/
-// GET /ships/stats
-export const getShipsNumericFields = async (req: Request, res: Response) => {
-  try {
-    // Compute min/max for numeric fields across all published ships
-    const numericStats = await prisma.ship.aggregate({
-      where: { isPublished: true },
-      _min: { beam: true, draft: true, cargoCapacity: true, price: true },
-      _max: { beam: true, draft: true, cargoCapacity: true, price: true },
-    });
-
-    res.status(200).json({ numericStats });
-  } catch (error) {
-    res.status(500).json({ message: "Internal server error" });
-  }
-};
-
-/* 
 PUBLISH SHIPS ADMIN ONLY
 */
 export const updatePublishedShip = async (req: Request, res: Response) => {

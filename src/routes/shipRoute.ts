@@ -5,7 +5,6 @@ import {
   deleteShip,
   getAllPublishedShips,
   getPublishedShip,
-  getShipsNumericFields,
   getDashboardShips,
   getShip,
   updatePublishedShip,
@@ -32,7 +31,6 @@ router.post(
 router.get("/published", getAllPublishedShips);
 router.get("/published/:slug", getPublishedShip);
 
-router.get("/numeric-fields", getShipsNumericFields);
 router.get("/pending-ships", authenticateUser, requireRole("ADMIN"), pendingCountShips);
 router.get("/price-bounds", authenticateUser, requireRole("ADMIN"), getPriceBounds);
 

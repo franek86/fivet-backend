@@ -12,14 +12,11 @@ import {
 
 export const revenuePeriods = ["weekly", "monthly", "yearly"];
 
-export const getAdminDashboard = async (req: Request, res: Response, next: NextFunction) => {
+export const getAdminDashboard = async (_req: Request, res: Response) => {
   try {
     const data = await serviceAdminDashboard();
 
-    res.status(200).json({
-      success: true,
-      data,
-    });
+    res.status(200).json(data);
   } catch (error) {
     console.log(error);
     res.status(500).json({ message: "Internal server error" });

@@ -7,87 +7,86 @@ import { Prisma } from "@prisma/client";
 import prisma from "../prismaClient";
 
 import { buildPageMeta } from "../utils/pagination";
-import { ShipTypeFilterSchema } from "../schemas/shipType.schema";
+import { CreateShipTypeSchema, idParamsSchema, ShipTypeFilterSchema, UpdateShipTypeSchema } from "../schemas/shipType.schema";
 
 /* CREATE SHIP TYPE BY ADMIN 
   Only admin can create ship type
 */
-export const createShipType = async (req: Request, res: Response): Promise<void> => {
-  const { name, description } = req.body;
+export const createShipType = async (req: Request, res: Response) => {
+  const parsed = CreateShipTypeSchema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({
+      message: "Invalid ship type data",
+      errors: parsed.error.flatten().fieldErrors,
+    });
+  }
 
   try {
-    const createNewData = await prisma.shipType.create({
-      data: {
-        name,
-        description,
-      },
+    const shipType = await prisma.shipType.create({
+      data: parsed.data,
     });
 
     res.status(201).json({
       message: "Ship type added successfully!",
-      data: createNewData,
+      data: shipType,
     });
   } catch (error) {
-    res.status(500).json({ message: "Internal server error" });
+    if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2002") {
+      return res.status(409).json({ message: "Ship type already exists" });
+    }
+    console.error("Failed to create ship type:", error);
+    res.status(500).json({ message: "Could not create ship type" });
   }
 };
 
 /* UPDATE SHIP TYPE BY ADMIN 
   Only admin can edit ship type
 */
-export const updateShipType = async (req: Request<{ id: string }>, res: Response): Promise<void> => {
-  const { id } = req.params;
+export const updateShipType = async (req: Request, res: Response) => {
+  const params = idParamsSchema.safeParse(req.params);
+  if (!params.success) return res.status(400).json({ message: "Invalid ship type id" });
 
-  if (!id) {
-    res.status(400).json({ message: "Ship type id could not found" });
-    return;
+  const parsed = UpdateShipTypeSchema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({
+      message: "Invalid ship type data",
+      errors: parsed.error.flatten().fieldErrors,
+    });
   }
 
-  const { name, description } = req.body;
-
   try {
-    const shipType = await prisma.shipType.findUnique({ where: { id } });
-    if (!shipType) {
-      res.status(404).json({ message: "Ship type is required" });
-      return;
-    }
-    const updateShipType = await prisma.shipType.update({
-      where: { id },
-      data: {
-        name,
-        description,
-      },
+    const shipType = await prisma.shipType.update({
+      where: { id: params.data.id },
+      data: parsed.data,
     });
-
-    res.status(200).json({ message: "Ship type updated successfully", data: updateShipType });
+    res.status(200).json(shipType);
   } catch (error) {
-    res.status(500).json({ message: "Internal server error" });
+    if (error instanceof Prisma.PrismaClientKnownRequestError) {
+      if (error.code === "P2025") return res.status(404).json({ message: "Ship type not found" });
+      if (error.code === "P2002") return res.status(409).json({ message: "Ship type already exists" });
+    }
+    console.error("Failed to update ship type:", error);
+    res.status(500).json({ message: "Could not update ship type" });
   }
 };
 
 /* DELETE SHIP TYPE BY ID FOR ADMIN
   Only admin can delete ship type
 */
-
-export const deleteShipType = async (req: Request<{ id: string }>, res: Response): Promise<void> => {
-  const { id } = req.params;
-  if (!id) {
-    res.status(400).json({ message: "Ship type ID is required" });
-    return;
-  }
+export const deleteShipType = async (req: Request, res: Response) => {
+  const params = idParamsSchema.safeParse(req.params);
+  if (!params.success) return res.status(400).json({ message: "Invalid ship type id" });
 
   try {
-    const findShipType = await prisma.shipType.findUnique({ where: { id } });
-    if (!findShipType) {
-      res.status(404).json({ message: "Ship type could not found" });
-      return;
-    }
-
-    await prisma.shipType.delete({ where: { id } });
-
-    res.status(200).json({ message: "Ship type deleted successfully" });
+    await prisma.shipType.delete({ where: { id: params.data.id } });
+    res.status(204).send();
   } catch (error) {
-    res.status(500).json({ message: "Internal server error" });
+    if (error instanceof Prisma.PrismaClientKnownRequestError) {
+      if (error.code === "P2025") return res.status(404).json({ message: "Ship type not found" });
+      if (error.code === "P2003") return res.status(409).json({ message: "Ship type is in use by existing ships" });
+    }
+    console.error("Failed to delete ship type:", error);
+    res.status(500).json({ message: "Could not delete ship type" });
   }
 };
 
