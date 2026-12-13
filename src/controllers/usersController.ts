@@ -199,7 +199,7 @@ export const getLastFiveProfile = async (req: Request, res: Response) => {
 
 export const updateVerifyUserByAdmin = async (req: Request, res: Response) => {
   try {
-    const adminId = req.user?.id;
+    const adminId = req.user?.userId;
     if (!adminId) return res.status(401).json({ message: "Unauthorized" });
 
     const parsed = UpdateVerifyUserSchema.safeParse(req.body);
@@ -226,20 +226,6 @@ export const updateVerifyUserByAdmin = async (req: Request, res: Response) => {
 
     if (target.role !== Role.BROKER && target.role !== Role.OWNER) {
       return res.status(400).json({ message: "Only Broker or Owner accounts can be verified" });
-    }
-
-    const data = {
-      verificationStatus,
-      verifiedAt: verificationStatus === "VERIFIED" ? new Date() : null,
-    };
-
-    const result =
-      target.role === Role.BROKER
-        ? await prisma.brokerProfile.updateMany({ where: { userId, verificationStatus: "PENDING" }, data })
-        : await prisma.ownerProfile.updateMany({ where: { userId, verificationStatus: "PENDING" }, data });
-
-    if (result.count === 0) {
-      return res.status(409).json({ message: "Profile not found or already reviewed" });
     }
 
     res.status(200).json({ userId, verificationStatus });
