@@ -1,6 +1,5 @@
 import prisma from "../prismaClient";
 import { Request, Response } from "express";
-import { CustomJwtPayload } from "../middleware/verifyToken";
 import { ListingStatus, NotificationType, Prisma } from "@prisma/client";
 
 import { getIO } from "../services/socket.service";
@@ -18,6 +17,8 @@ import { sendAdminNotification, sendUserNotification } from "./notificationContr
 import { CreateShipSchema, EditShipSchema, idParamsSchema, PublishBodySchema, ReviewBodySchema } from "../schemas/ship.schema";
 import { DashboardShipFilterSchema, ShipFilterSchema } from "../schemas/shipFilter.schema";
 import { PaginationSchema } from "../schemas/pagination.schema";
+import { emitToRoom } from "../socket/emit";
+import { rooms } from "../socket/rooms";
 
 /* 
 LIMIT CREATE SHIP FOR USERS DEPEND OF SUBSCRIPTION
@@ -661,6 +662,10 @@ export const reviewApprovalShip = async (req: Request, res: Response) => {
     }
 
     res.status(200).json({ id: shipId, listingStatus: review.status });
+
+    notifyShipReviewed(shipId, approved, approved ? null : review.rejectionReason).catch((err) =>
+      console.error({ err }, "Ship review notify failed"),
+    );
   } catch (error) {
     res.status(500).json({ message: "Could not review vessel" });
   }
@@ -687,4 +692,25 @@ export const getPriceBounds = async (_req: Request, res: Response) => {
     console.log(error);
     res.status(500).json({ message: "Internal server error" });
   }
+};
+
+/* Notify user when vessels approved by admin */
+const notifyShipReviewed = async (shipId: string, approved: boolean, rejectionReason: string | null) => {
+  const ship = await prisma.ship.findUnique({
+    where: { id: shipId },
+    select: { id: true, shipName: true, listedById: true },
+  });
+  if (!ship?.listedById) return;
+
+  const message = approved
+    ? `Your vessel "${ship.shipName}" has been approved.`
+    : `Your vessel "${ship.shipName}" was rejected: ${rejectionReason}`;
+
+  await sendUserNotification(ship.listedById, message, "INFO");
+
+  // opcionalno: da klijent osvježi listu brodova bez reloada
+  emitToRoom(rooms.user(ship.listedById), "ship:reviewed", {
+    shipId: ship.id,
+    listingStatus: approved ? "VERIFIED" : "REJECTED",
+  });
 };

@@ -95,7 +95,7 @@ export const getAllUsers = async (req: Request, res: Response) => {
 
 /* GET OWNERS */
 export const getAllOwners = async (req: Request, res: Response) => {
-  const brokerId = req.user?.id;
+  const brokerId = req.user?.userId;
   if (!brokerId) return res.status(401).json({ message: "Unauthorized" });
 
   const parsed = OwnersQuerySchema.safeParse(req.query);

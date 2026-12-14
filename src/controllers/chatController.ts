@@ -1,9 +1,6 @@
 import { NextFunction, Request, Response } from "express";
-import prisma from "../prismaClient";
 
-import { logger } from "../config/logger";
-
-import { AuthError, NotFoundError } from "../helpers/error.helpers";
+import { AuthError } from "../helpers/error.helpers";
 
 import { getChatMessagesService, getConversationsService } from "../services/chat.service";
 

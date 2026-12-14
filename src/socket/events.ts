@@ -6,6 +6,7 @@ export type ServerEvents = {
   "notification:count": { count: number };
   "inquiry:new": { id: string; shipId: string };
   "ship:published": { shipId: string; shipName: string };
+  "ship:reviewed": { shipId: string; listingStatus: "VERIFIED" | "REJECTED" };
   "message:new": Message;
   "message:notification": {
     conversationId: string;
