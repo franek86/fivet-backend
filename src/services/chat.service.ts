@@ -46,50 +46,23 @@ export const getChatMessagesService = async (conversationId: string, userId: str
 /* GET CONVERSATIONS */
 /* -------------------------------------------------------------------------- */
 export const getConversationsService = async (userId: string, search?: string) => {
+  const s = search?.trim();
+
   const where: Prisma.ConversationWhereInput = {
     OR: [{ ownerId: userId }, { brokerId: userId }],
+    ...(s
+      ? {
+          AND: [
+            {
+              OR: [
+                { ownerId: userId, broker: { fullName: { contains: s, mode: "insensitive" } } },
+                { brokerId: userId, owner: { fullName: { contains: s, mode: "insensitive" } } },
+              ],
+            },
+          ],
+        }
+      : {}),
   };
-
-  if (search?.trim()) {
-    const searchValue = search.trim();
-
-    where.AND = {
-      OR: [
-        {
-          owner: {
-            fullName: {
-              contains: searchValue,
-              mode: "insensitive",
-            },
-          },
-        },
-        {
-          owner: {
-            email: {
-              contains: searchValue,
-              mode: "insensitive",
-            },
-          },
-        },
-        {
-          broker: {
-            fullName: {
-              contains: searchValue,
-              mode: "insensitive",
-            },
-          },
-        },
-        {
-          broker: {
-            email: {
-              contains: searchValue,
-              mode: "insensitive",
-            },
-          },
-        },
-      ],
-    };
-  }
 
   const conversations = await prisma.conversation.findMany({
     where,

@@ -16,14 +16,10 @@ const getUserConversation = async (conversationId: string, userId: string) => {
     where: { id: conversationId },
     select: { id: true, ownerId: true, brokerId: true, status: true },
   });
-  if (!conversation) {
-    return null;
-  }
+  if (!conversation) return null;
+
   const isParticipant = conversation.ownerId === userId || conversation.brokerId === userId;
-  if (!isParticipant) {
-    return null;
-  }
-  return conversation;
+  return isParticipant ? conversation : null;
 };
 
 //Chat error
@@ -31,74 +27,65 @@ const emitChatError = (socket: Socket, message: string) => {
   socket.emit("chat:error", { message });
 };
 
+// rate limit: max 10 messages per 10 sek in socket
+const WINDOW_MS = 10_000;
+const MAX_MESSAGES = 10;
+
 /* -------------------------------------------------------------------------- */
 /* CHAT HANDLERS */
 /* -------------------------------------------------------------------------- */
 export const registerChatHandlers = (socket: Socket, userId: string) => {
-  socket.on("conversation:join", async (conversationId: string) => {
+  const sentAt: number[] = [];
+
+  const canSend = () => {
+    const now = Date.now();
+    while (sentAt.length && now - sentAt[0] > WINDOW_MS) sentAt.shift();
+    if (sentAt.length >= MAX_MESSAGES) return false;
+    sentAt.push(now);
+    return true;
+  };
+
+  /*---------------------------- Join -----------------------------------------*/
+  socket.on("conversation:join", async (rawId: string) => {
     try {
-      const parsedData = ConversationIdSchema.safeParse(conversationId);
-      if (!parsedData.success) {
-        emitChatError(socket, "Invalid conversation ID");
-        return;
-      }
+      const parsed = ConversationIdSchema.safeParse(rawId);
+      if (!parsed.success) return emitChatError(socket, "Invalid conversation ID");
+      const conversationId = parsed.data;
 
       const conversation = await getUserConversation(conversationId, userId);
-
-      if (!conversation) {
-        emitChatError(socket, "Conversation not found");
-        return;
-      }
-
-      if (conversation.status !== "ACTIVE") {
-        emitChatError(socket, "Conversation is closed");
-        return;
-      }
+      if (!conversation) return emitChatError(socket, "Conversation not found");
+      if (conversation.status !== "ACTIVE") return emitChatError(socket, "Conversation is closed");
 
       socket.join(getConversationRoom(conversationId));
       logger.info(`[CHAT] User ${userId} joined conversation ${conversationId}`);
     } catch (error) {
-      logger.error(`[CHAT] Join conversation error: ${String(error)}`);
+      logger.error({ err: error }, "[CHAT] Join conversation error");
       emitChatError(socket, "Unable to join conversation");
     }
   });
 
-  /* -------------------------------------------------------------------------- */
-  /* LEAVE CONVERSATION */
-  /* -------------------------------------------------------------------------- */
+  /* ------------------------- Leave -----------------------------------*/
+  socket.on("conversation:leave", (rawId: unknown) => {
+    const parsed = ConversationIdSchema.safeParse(rawId);
+    if (!parsed.success) return;
+    socket.leave(getConversationRoom(parsed.data));
 
-  socket.on("conversation:leave", (conversationId: string) => {
-    socket.leave(getConversationRoom(conversationId));
-
-    logger.info(`[CHAT] User ${userId} left conversation ${conversationId}`);
+    logger.info(`[CHAT] User ${userId} left conversation ${parsed.data}`);
   });
 
-  /* -------------------------------------------------------------------------- */
-  /* SEND MESSAGE */
-  /* -------------------------------------------------------------------------- */
-
-  socket.on("message:send", async (payload) => {
+  /* --------------------------- Send ----------------------------------*/
+  socket.on("message:send", async (payload: unknown) => {
     try {
-      const parsedData = SendMessageSchema.safeParse(payload);
-      if (!parsedData.success) {
-        emitChatError(socket, "Invalid message data");
-        return;
-      }
+      if (!canSend()) return emitChatError(socket, "You are sending messages too fast");
 
-      const { conversationId, content } = parsedData.data;
+      const parsed = SendMessageSchema.safeParse(payload);
+      if (!parsed.success) return emitChatError(socket, "Invalid message data");
+      const { conversationId, content } = parsed.data;
 
       //Check conversation
       const conversation = await getUserConversation(conversationId, userId);
-
-      if (!conversation) {
-        emitChatError(socket, "Conversation not found");
-        return;
-      }
-
-      if (conversation.status !== "ACTIVE") {
-        emitChatError(socket, "Conversation is closed");
-        return;
-      }
+      if (!conversation) return emitChatError(socket, "Conversation not found");
+      if (conversation.status !== "ACTIVE") return emitChatError(socket, "Conversation is closed");
 
       //Find recipent
       const recipientId = conversation.ownerId === userId ? conversation.brokerId : conversation.ownerId;
@@ -140,7 +127,7 @@ export const registerChatHandlers = (socket: Socket, userId: string) => {
       io.to(getConversationRoom(conversationId)).emit("message:new", message);
 
       //Notify recipient directly
-      io.to(getUserRoom(recipientId)).emit("message:notification", {
+      io.to(getUserRoom(recipientId)).except(getConversationRoom(conversationId)).emit("message:notification", {
         conversationId,
         messageId: message.id,
         senderId: userId,
@@ -155,24 +142,15 @@ export const registerChatHandlers = (socket: Socket, userId: string) => {
     }
   });
 
-  /* -------------------------------------------------------------------------- */
-  /* COUNT READ MESSAEGE */
-  /* -------------------------------------------------------------------------- */
-  socket.on("conversation:read", async (conversationId: string) => {
+  /*------------------------------------ READ ------------------------------*/
+  socket.on("conversation:read", async (rawId: unknown) => {
     try {
-      const parsedData = ConversationIdSchema.safeParse(conversationId);
-
-      if (!parsedData.success) {
-        emitChatError(socket, "Invalid conversation ID");
-        return;
-      }
+      const parsed = ConversationIdSchema.safeParse(rawId);
+      if (!parsed.success) return emitChatError(socket, "Invalid conversation ID");
+      const conversationId = parsed.data;
 
       const conversation = await getUserConversation(conversationId, userId);
-
-      if (!conversation) {
-        emitChatError(socket, "Conversation not found");
-        return;
-      }
+      if (!conversation) return emitChatError(socket, "Conversation not found");
 
       await prisma.message.updateMany({
         where: {
@@ -187,10 +165,9 @@ export const registerChatHandlers = (socket: Socket, userId: string) => {
         },
       });
 
-      const io = getIO();
-
-      io.to(getUserRoom(userId)).emit("conversation:read", {
+      getIO().to(getConversationRoom(conversationId)).to(getUserRoom(userId)).emit("conversation:read", {
         conversationId,
+        readerId: userId,
       });
 
       logger.info(`[CHAT] User ${userId} read conversation ${conversationId}`);
