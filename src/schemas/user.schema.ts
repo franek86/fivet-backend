@@ -88,8 +88,8 @@ export const UserFilterSchema = z.object({
     .enum(["true", "false"])
     .transform((value) => value === "true")
     .optional(),
-  createdFrom: z.string().date().optional(),
-  createdTo: z.string().date().optional(),
+  createdFrom: z.coerce.date().optional(),
+  createdTo: z.coerce.date().optional(),
   sortBy: z.enum(["createdAt", "fullName", "lastLogin"]).default("createdAt"),
   order: z.enum(["asc", "desc"]).default("desc"),
   page: z.coerce.number().int().min(1).default(1),
