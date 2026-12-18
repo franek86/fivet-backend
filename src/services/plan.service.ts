@@ -10,6 +10,11 @@ export const getUserPlan = async (userId: string): Promise<Plan> => {
   return (sub?.plan as Plan) ?? "STARTER";
 };
 
+export const getPlanLimits = (plan: Plan) => ({
+  maxShips: PLAN_LIMITS[plan].maxShips,
+  maxImages: PLAN_LIMITS[plan].maxImages,
+});
+
 export class PlanLimitError extends Error {
   constructor(
     public code: "SHIP_LIMIT_REACHED" | "PLAN_UPGRADE_REQUIRED",

@@ -3,6 +3,7 @@ import {
   ListingStatus,
   PaymentStatus,
   PostStatus,
+  Prisma,
   Role,
   AssignmentStatus,
   BrokerRequestStatus,
@@ -10,6 +11,8 @@ import {
   EventStatus,
 } from "@prisma/client";
 import prisma from "../prismaClient";
+import { getUserPlan, getPlanLimits } from "./plan.service";
+import type { DashboardPeriod } from "../schemas/dashboardStatistics.schema";
 
 interface UsersByCountry {
   country: string;
@@ -690,5 +693,143 @@ export const serivceOwnerDashboard = async (userId: string) => {
     recentBrokerRequests,
     recentInquiries,
     upcomingEvents,
+  };
+};
+
+type ResourceUsage = {
+  used: number;
+  limit: number | null;
+  remaining: number | null;
+  percentage: number | null;
+};
+
+const PERIOD_DAYS: Record<DashboardPeriod, number> = {
+  TODAY: 0,
+  LAST_3_DAYS: 2,
+  LAST_30_DAYS: 29,
+  LAST_70_DAYS: 69,
+  LAST_90_DAYS: 89,
+};
+
+const userShipScope = (userId: string): Prisma.ShipWhereInput => ({
+  OR: [{ listedById: userId }, { ownerId: userId }],
+});
+
+const periodStart = (period?: DashboardPeriod): Date | undefined => {
+  if (!period) return undefined;
+
+  const start = new Date();
+  start.setHours(0, 0, 0, 0);
+  start.setDate(start.getDate() - PERIOD_DAYS[period]);
+  return start;
+};
+
+const resourceUsage = (used: number, limit: number | null): ResourceUsage => {
+  if (limit === null) {
+    return { used, limit: null, remaining: null, percentage: null };
+  }
+
+  const percentage = limit === 0 ? (used > 0 ? 100 : 0) : Math.min(100, Math.round((used / limit) * 100));
+
+  return { used, limit, remaining: Math.max(0, limit - used), percentage };
+};
+
+export const serviceDashboardStatistics = async (userId: string, period?: DashboardPeriod) => {
+  const scope = userShipScope(userId);
+  const start = periodStart(period);
+
+  const [
+    totalBoats,
+    listingCounts,
+    publishedBoats,
+    unpublishedBoats,
+    totalInquiries,
+    newInquiries,
+    mostViewedShips,
+    plan,
+    galleryImages,
+    shipsWithMainImage,
+  ] = await Promise.all([
+    prisma.ship.count({ where: scope }),
+
+    prisma.ship.groupBy({
+      by: ["listingStatus"],
+      where: scope,
+      _count: { _all: true },
+    }),
+
+    prisma.ship.count({
+      where: { ...scope, ...verifiedPublishedShipWhere },
+    }),
+
+    prisma.ship.count({
+      where: { ...scope, listingStatus: ListingStatus.VERIFIED, isPublished: false },
+    }),
+
+    prisma.inquiry.count({ where: { recipientId: userId } }),
+
+    prisma.inquiry.count({
+      where: {
+        recipientId: userId,
+        status: InquiryStatus.OPEN,
+        ...(start ? { createdAt: { gte: start } } : {}),
+      },
+    }),
+
+    prisma.ship.findMany({
+      where: scope,
+      orderBy: [{ clicks: "desc" }, { createdAt: "desc" }],
+      take: 3,
+      select: {
+        id: true,
+        shipName: true,
+        slug: true,
+        mainImage: true,
+        clicks: true,
+      },
+    }),
+
+    getUserPlan(userId),
+
+    prisma.shipImages.count({ where: { ship: { is: scope } } }),
+
+    prisma.ship.count({ where: { ...scope, mainImage: { not: null } } }),
+  ]);
+
+  const counts: Record<ListingStatus, number> = {
+    [ListingStatus.PENDING]: 0,
+    [ListingStatus.VERIFIED]: 0,
+    [ListingStatus.REJECTED]: 0,
+  };
+  for (const row of listingCounts) counts[row.listingStatus] = row._count._all;
+
+  const limits = getPlanLimits(plan);
+  const imagesUsed = galleryImages + shipsWithMainImage;
+
+  return {
+    boatStatistics: {
+      totalBoats,
+      approvedBoats: counts.VERIFIED,
+      pendingBoats: counts.PENDING,
+      rejectedBoats: counts.REJECTED,
+      publishedBoats,
+      unpublishedBoats,
+    },
+    inquiryStatistics: {
+      totalInquiries,
+      newInquiries,
+    },
+    mostViewedBoats: mostViewedShips.map((ship) => ({
+      id: ship.id,
+      title: ship.shipName,
+      slug: ship.slug,
+      mainImage: ship.mainImage,
+      totalViews: ship.clicks,
+    })),
+    subscriptionUsage: {
+      plan,
+      boats: resourceUsage(totalBoats, limits.maxShips),
+      images: resourceUsage(imagesUsed, limits.maxImages),
+    },
   };
 };

@@ -1,11 +1,13 @@
 import type { Request, Response, NextFunction } from "express";
-import { AuthError } from "../helpers/error.helpers";
+import { AuthError, ValidationError } from "../helpers/error.helpers";
+import { dashboardStatisticsQuerySchema } from "../schemas/dashboardStatistics.schema";
 
 import {
   RevenuePeriod,
   serivceBrokerDashboard,
   serivceOwnerDashboard,
   serviceAdminDashboard,
+  serviceDashboardStatistics,
   serviceRevenue,
   serviceUsersByCountry,
 } from "../services/statistic.service";
@@ -87,6 +89,29 @@ export const getOwnerDashboard = async (req: Request, res: Response, next: NextF
     }
 
     const data = await serivceOwnerDashboard(userId);
+
+    res.status(200).json({
+      success: true,
+      data,
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+export const getDashboardStatistics = async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const userId = req.user?.userId;
+    if (!userId) {
+      throw new AuthError("Unauthorized");
+    }
+
+    const parsed = dashboardStatisticsQuerySchema.safeParse(req.query);
+    if (!parsed.success) {
+      throw new ValidationError("Invalid query", parsed.error.flatten().fieldErrors);
+    }
+
+    const data = await serviceDashboardStatistics(userId, parsed.data.period);
 
     res.status(200).json({
       success: true,
