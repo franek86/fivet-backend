@@ -26,6 +26,7 @@ import chatRoute from "./routes/chatRoute";
 import statisticRoute from "./routes/statisticRoute";
 import settingsRoute from "./routes/settingsRoute";
 import inqueryRoute from "./routes/inqueryRoute";
+import favoriteRoute from "./routes/favoriteRoute";
 
 import { stripeWebhook } from "./controllers/stripeWebhookController";
 
@@ -103,6 +104,7 @@ app.use("/chat", chatRoute);
 app.use("/statistics", statisticRoute);
 app.use("/settings", settingsRoute);
 app.use("/inqueries", inqueryRoute);
+app.use("/favorite", favoriteRoute);
 app.use("/stripe", stripeRoute);
 app.use(
   "/geo",
